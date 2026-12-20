@@ -10,8 +10,10 @@ import {
 } from './lib/storage';
 import { checkApiHealth } from './lib/api';
 import {
+  apiAuthStatus,
   apiFetchAccountProjects,
   apiGetMe,
+  apiLogout,
   apiSaveAccountProjects,
   clearAuthSession,
   loadAuthToken,
@@ -74,36 +76,39 @@ export const App: React.FC = () => {
     checkApiHealth().then((h) => setHasServerKey(h.hasServerKey));
   }, []);
 
-  // Validate saved session & load account projects on app startup
+  // Validate saved session (via Bearer token OR HttpOnly cookie) & load account projects on startup
   useEffect(() => {
-    const token = loadAuthToken();
-    if (!token) return;
     let active = true;
     (async () => {
-      const me = await apiGetMe(token);
+      const status = await apiAuthStatus();
+      if (!active) return;
+      if (status.ok) setStorageMode(status.storageMode);
+
+      const token = loadAuthToken();
+      const me = await apiGetMe(token || undefined);
       if (!active) return;
       if (!me.ok || !me.user) {
-        clearAuthSession();
+        if (token) clearAuthSession();
         setUser(null);
         setProjects(loadProjects());
         return;
       }
-      setUser(me.user);
-      if (me.storageMode) setStorageMode(me.storageMode);
 
-      const res = await apiFetchAccountProjects(token);
+      const res = await apiFetchAccountProjects(token || undefined);
       if (!active) return;
-      if (res.ok && Array.isArray(res.projects)) {
-        const localCache = loadUserLocalProjectsCache(me.user.id);
-        const merged =
-          res.storageMode === 'ephemeral'
-            ? mergeProjectsById(res.projects, localCache)
-            : res.projects;
-        hydratedAccountRef.current = me.user.id;
-        setProjects(merged);
-        saveUserLocalProjectsCache(me.user.id, merged);
-        setSyncStatus('saved');
-      }
+      const serverProjs = res.ok && Array.isArray(res.projects) ? res.projects : [];
+      const localCache = loadUserLocalProjectsCache(me.user.id);
+      const merged =
+        res.storageMode === 'ephemeral'
+          ? mergeProjectsById(serverProjs, localCache)
+          : serverProjs;
+
+      hydratedAccountRef.current = me.user.id;
+      if (me.storageMode) setStorageMode(me.storageMode);
+      setUser(me.user);
+      setProjects(merged);
+      saveUserLocalProjectsCache(me.user.id, merged);
+      setSyncStatus('saved');
     })();
     return () => {
       active = false;
@@ -156,10 +161,10 @@ export const App: React.FC = () => {
       importGuestProjects: boolean;
     }) => {
       saveAuthSession(token, nextUser);
-      setUser(nextUser);
       setStorageMode(mode);
       setShowAuthModal(null);
 
+      // Fetch account projects FIRST BEFORE updating user state (prevents race overwriting server projects!)
       const guestProjs = importGuestProjects ? loadProjects() : [];
       const fetched = await apiFetchAccountProjects(token);
       const serverProjs = fetched.ok && Array.isArray(fetched.projects) ? fetched.projects : [];
@@ -169,8 +174,9 @@ export const App: React.FC = () => {
       const merged = importGuestProjects ? mergeProjectsById(guestProjs, base) : base;
 
       hydratedAccountRef.current = nextUser.id;
-      setProjects(merged);
       saveUserLocalProjectsCache(nextUser.id, merged);
+      setUser(nextUser);
+      setProjects(merged);
 
       if (importGuestProjects && guestProjs.length > 0) {
         setSyncStatus('saving');
@@ -206,6 +212,7 @@ export const App: React.FC = () => {
   const handleSignOut = useCallback(() => {
     if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
     clearAuthSession();
+    void apiLogout();
     hydratedAccountRef.current = null;
     setUser(null);
     setActiveProjectId(null);

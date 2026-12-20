@@ -38,8 +38,7 @@ import {
   ChevronUp,
   SunMedium,
   Power,
-  Armchair,
-  Bed,
+  Ruler,
 } from 'lucide-react';
 import {
   DEFAULT_SCENE_SETTINGS,
@@ -61,7 +60,13 @@ import { RoomShell3D } from '../three/RoomShell3D';
 import { ArchitecturalItem3D } from '../three/ArchitecturalItems3D';
 import { OutsideEnvironment3D } from '../three/OutsideEnvironment3D';
 import { FirstPersonController, type ActivePosture } from '../three/FirstPersonController';
+import {
+  PlacementAndDragController,
+  clampPositionToWalls,
+  snapItemToWall,
+} from '../three/PlacementAndDragController';
 import { SceneSettingsPopover } from './SceneSettingsPopover';
+import { BlueprintView2D } from './BlueprintView2D';
 import { RoomFinishesPanel } from './RoomFinishesPanel';
 import { PalettePanel } from './PalettePanel';
 import { ProductFinderPanel } from './ProductFinderPanel';
@@ -70,7 +75,8 @@ import { GlbEditorModal } from './GlbEditorModal';
 import { StaplePreviewSvg } from './StaplePreviewSvg';
 import { apiGenerateGlb, proxyImageUrl } from '../../lib/api';
 import { cacheRemoteGlbInBrowser } from '../../lib/modelStore';
-import { detectItemInteraction } from '../../lib/interactions';
+import { detectItemInteraction, isSeatItem } from '../../lib/interactions';
+import { getEditablePartsForItem } from '../../lib/itemParts';
 import { isDefaultTextureAdjustments, normalizeTextureAdjustments } from '../../lib/textureAdjust';
 
 interface StudioEditorProps {
@@ -84,7 +90,7 @@ interface StudioEditorProps {
 }
 
 type LeftTab = 'build' | 'finishes' | 'palette' | 'shop';
-type CameraPreset = 'orbit' | 'top' | 'eye' | 'fpv';
+type CameraPreset = 'orbit' | 'blueprint' | 'fpv';
 
 interface StapleTemplate {
   name: string;
@@ -267,19 +273,17 @@ const CameraRigAndWasd: React.FC<{
   presetTrigger: number;
   wallHeight: number;
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
-  suppressInteractKey?: string;
-}> = ({ preset, presetTrigger, wallHeight, controlsRef, suppressInteractKey }) => {
+}> = ({ preset, presetTrigger, wallHeight, controlsRef }) => {
   const { camera } = useThree();
   const keysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (preset === 'fpv') return;
+      if (preset !== 'orbit') return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const k = e.key.toLowerCase();
-      if (suppressInteractKey && k === suppressInteractKey) return;
       if (['w', 'a', 's', 'd', 'q', 'e', 'shift'].includes(k)) {
         keysRef.current.add(k);
       }
@@ -297,40 +301,22 @@ const CameraRigAndWasd: React.FC<{
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [preset, suppressInteractKey]);
+  }, [preset]);
 
   useEffect(() => {
-    if (preset === 'fpv') return;
+    if (preset !== 'orbit') return;
     const controls = controlsRef.current;
-    if (preset === 'top') {
-      camera.position.set(0.01, 9.5, 0.01);
-      if (controls) {
-        controls.target.set(0, 0, 0);
-        controls.update();
-      } else {
-        camera.lookAt(0, 0, 0);
-      }
-    } else if (preset === 'eye') {
-      camera.position.set(0, 1.55, 2.2);
-      if (controls) {
-        controls.target.set(0, 1.35, -1.5);
-        controls.update();
-      } else {
-        camera.lookAt(0, 1.35, -1.5);
-      }
+    camera.position.set(5.6, Math.max(4.2, wallHeight * 1.6), 5.8);
+    if (controls) {
+      controls.target.set(0, wallHeight * 0.35, 0);
+      controls.update();
     } else {
-      camera.position.set(5.6, Math.max(4.2, wallHeight * 1.6), 5.8);
-      if (controls) {
-        controls.target.set(0, wallHeight * 0.35, 0);
-        controls.update();
-      } else {
-        camera.lookAt(0, wallHeight * 0.35, 0);
-      }
+      camera.lookAt(0, wallHeight * 0.35, 0);
     }
   }, [preset, presetTrigger, camera, wallHeight, controlsRef]);
 
   useFrame((_state, delta) => {
-    if (preset === 'fpv') return;
+    if (preset !== 'orbit') return;
     const keys = keysRef.current;
     if (keys.size === 0) return;
 
@@ -372,9 +358,12 @@ interface InteractiveItemProps {
   selected: boolean;
   targeted: boolean;
   isFpv: boolean;
+  placingActive: boolean;
+  surfaceDragging: boolean;
   transformMode: 'translate' | 'rotate';
   onSelect: () => void;
-  onHoverInteract: (itemId: string | null) => void;
+  onStartSurfaceDrag: () => void;
+  onSeatHeightDetected: (seatHeightM: number) => void;
   onTransformChange: (pos: [number, number, number], rotY: number) => void;
   onDraggingChange: (dragging: boolean) => void;
 }
@@ -384,15 +373,19 @@ const InteractiveItem: React.FC<InteractiveItemProps> = ({
   selected,
   targeted,
   isFpv,
+  placingActive,
+  surfaceDragging,
   transformMode,
   onSelect,
-  onHoverInteract,
+  onStartSurfaceDrag,
+  onSeatHeightDetected,
   onTransformChange,
   onDraggingChange,
 }) => {
   const groupRef = useRef<THREE.Group>(null);
   const [groupObj, setGroupObj] = useState<THREE.Group | null>(null);
   const interaction = useMemo(() => detectItemInteraction(item), [item]);
+  const isWallLockedOpening = item.kind === 'door' || item.kind === 'window';
 
   useEffect(() => {
     setGroupObj(groupRef.current);
@@ -405,26 +398,29 @@ const InteractiveItem: React.FC<InteractiveItemProps> = ({
         position={item.position}
         rotation={[0, item.rotationY, 0]}
         userData={{ interactItemId: interaction ? item.id : undefined }}
+        onPointerDown={(e) => {
+          // AFTER an object is selected in Orbit, clicking & holding left-click on it drags it across floor & walls!
+          if (isFpv || placingActive || !selected) return;
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          onStartSurfaceDrag();
+        }}
         onClick={(e) => {
-          if (isFpv) return;
+          if (isFpv || placingActive) return;
           e.stopPropagation();
-          onSelect();
-        }}
-        onPointerOver={(e) => {
-          if (isFpv || !interaction) return;
-          e.stopPropagation();
-          onHoverInteract(item.id);
-        }}
-        onPointerOut={(e) => {
-          if (isFpv || !interaction) return;
-          e.stopPropagation();
-          onHoverInteract(null);
+          if (!selected) onSelect();
         }}
       >
-        <ArchitecturalItem3D item={item} selected={selected && !isFpv} targeted={targeted} />
+        <ArchitecturalItem3D
+          item={item}
+          selected={selected && !isFpv}
+          targeted={isFpv && targeted}
+          onSeatHeightDetected={onSeatHeightDetected}
+        />
       </group>
 
-      {selected && !isFpv && groupObj && (
+      {/* Free-space TransformControls hidden for Doors/Windows so they remain STRICTLY on walls! */}
+      {selected && !isFpv && !placingActive && !surfaceDragging && !isWallLockedOpening && groupObj && (
         <TransformControls
           object={groupObj}
           mode={transformMode}
@@ -474,7 +470,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
   const [showSceneSettings, setShowSceneSettings] = useState(false);
   const [showLinkModal, setShowLinkModal] = useState(false);
   const [editingGlbItemId, setEditingGlbItemId] = useState<string | null>(null);
-  const [placingStaple, setPlacingStaple] = useState<StapleTemplate | null>(null);
+  const [placingItem, setPlacingItem] = useState<RoomItem | null>(null);
+  const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
   const [history, setHistory] = useState<Project[]>([]);
   const [upgradingGlb, setUpgradingGlb] = useState(false);
   const [inspectorGlbErr, setInspectorGlbErr] = useState<string | null>(null);
@@ -483,8 +480,6 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
   // First-Person Walk & Furniture Interaction state
   const [posture, setPosture] = useState<ActivePosture | null>(null);
   const [fpvTargetId, setFpvTargetId] = useState<string | null>(null);
-  const [hoverInteractId, setHoverInteractId] = useState<string | null>(null);
-  const [pointerLocked, setPointerLocked] = useState(false);
   const [holdProgress, setHoldProgress] = useState(0);
   const [holdPos, setHoldPos] = useState<{ x: number; y: number } | null>(null);
 
@@ -494,6 +489,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
   const orbitControlsRef = useRef<OrbitControlsImpl | null>(null);
 
   const isFpv = cameraPreset === 'fpv';
+  const isBlueprint = cameraPreset === 'blueprint';
 
   const sceneSettings: SceneSettings = useMemo(
     () => ({ ...DEFAULT_SCENE_SETTINGS, ...(project.sceneSettings || {}) }),
@@ -525,7 +521,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
         prevCutawayRef.current = cutawayWalls;
         setCutawayWalls(false); // Surround player with full walls in First Person Walk!
         setSelectedId(null);
-        setPlacingStaple(null);
+        setPlacingItem(null);
+        setDraggingItemId(null);
         setMobilePanelOpen(false);
       } else if (next !== 'fpv' && cameraPreset === 'fpv') {
         setPosture(null);
@@ -547,14 +544,13 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
     [project.palettes, project.activePaletteId]
   );
 
-  // Active targeted interactive item (crosshair raycast in FPV, or pointer hover / selected interactive in Orbit)
+  // Active targeted interactive item (ONLY via crosshair raycast in First Person!)
   const activeInteractItem = useMemo(() => {
-    const id = isFpv ? fpvTargetId : hoverInteractId;
-    if (!id) return null;
-    const found = project.items.find((i) => i.id === id) || null;
+    if (!isFpv || !fpvTargetId) return null;
+    const found = project.items.find((i) => i.id === fpvTargetId) || null;
     if (!found || !detectItemInteraction(found)) return null;
     return found;
-  }, [isFpv, fpvTargetId, hoverInteractId, project.items]);
+  }, [isFpv, fpvTargetId, project.items]);
 
   const activeInteraction = useMemo(
     () => (activeInteractItem ? detectItemInteraction(activeInteractItem) : null),
@@ -582,16 +578,85 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
     onUpdateProject(prev);
   }, [history, onUpdateProject]);
 
+  // Start live mouse-follow placement ghost for ANY item (never just spawns abruptly at center!)
+  const startPlacingItem = useCallback(
+    (rawItem: RoomItem) => {
+      if (cameraPreset !== 'orbit') {
+        setPosture(null);
+        setCameraPreset('orbit');
+      }
+      const segs = computeWallSegments(project.room.points);
+      let initialized: RoomItem = { ...rawItem };
+      if (rawItem.kind === 'door' || rawItem.kind === 'window' || rawItem.mountType === 'wall') {
+        if (segs.length > 0) {
+          const seg = segs[0];
+          const snapped = snapItemToWall(
+            new THREE.Vector3(seg.midX, rawItem.kind === 'door' ? 0 : rawItem.elevation ?? 1.25, seg.midZ),
+            seg,
+            rawItem,
+            project.room.wallHeight,
+            project.room.wallThickness
+          );
+          initialized = { ...rawItem, ...snapped };
+        }
+      } else if (rawItem.mountType === 'ceiling') {
+        initialized = { ...rawItem, position: [0, project.room.wallHeight, 0] };
+      } else {
+        const clamped = clampPositionToWalls(
+          0,
+          0,
+          rawItem.dimensions.width,
+          rawItem.dimensions.depth,
+          rawItem.rotationY,
+          segs
+        );
+        initialized = { ...rawItem, position: [clamped.x, 0, clamped.z] };
+      }
+      setSelectedId(null);
+      setDraggingItemId(null);
+      setPlacingItem(initialized);
+      setMobilePanelOpen(false);
+    },
+    [cameraPreset, project.room.points, project.room.wallHeight, project.room.wallThickness]
+  );
+
+  const placingItemRef = useRef<RoomItem | null>(null);
+  placingItemRef.current = placingItem;
+
+  const confirmPlacingItem = useCallback(() => {
+    const curr = placingItemRef.current;
+    if (!curr) return;
+    const placed = { ...curr, id: curr.id || `item-${Date.now()}` };
+    setPlacingItem(null);
+    commitProject((prev) => ({ ...prev, items: [...prev.items, placed] }));
+    setSelectedId(placed.id);
+  }, [commitProject]);
+
   const addItemToRoom = useCallback(
     (newItem: RoomItem) => {
-      const adjusted =
-        newItem.mountType === 'ceiling'
-          ? { ...newItem, position: [0, project.room.wallHeight, 0] as [number, number, number] }
-          : newItem;
-      commitProject((prev) => ({ ...prev, items: [...prev.items, adjusted] }));
-      setSelectedId(adjusted.id);
+      startPlacingItem(newItem);
     },
-    [commitProject, project.room.wallHeight]
+    [startPlacingItem]
+  );
+
+  // Silent live update during 60fps surface drag (one undo snapshot is pushed when drag starts!)
+  const updateItemLive = useCallback(
+    (id: string, patch: Partial<RoomItem>) => {
+      onUpdateProject({
+        ...project,
+        items: project.items.map((it) => (it.id === id ? { ...it, ...patch } : it)),
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [project, onUpdateProject]
+  );
+
+  const startSurfaceDrag = useCallback(
+    (id: string) => {
+      setHistory((h) => [...h.slice(-24), project]);
+      setDraggingItemId(id);
+    },
+    [project]
   );
 
   const updateItem = useCallback(
@@ -614,16 +679,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
 
   const handleInteractWithItem = useCallback(
     (item: RoomItem | null) => {
-      // If no new target (or targeting the same furniture we are sitting/lying on), stand up!
-      if (!item) {
-        if (posture) setPosture(null);
-        return;
-      }
+      if (!item) return;
       const info = detectItemInteraction(item);
-      if (!info) {
-        if (posture) setPosture(null);
-        return;
-      }
+      if (!info) return;
 
       if (info.kind === 'tv') {
         const nextOn = !item.interactiveState?.isOn;
@@ -640,24 +698,17 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
         updateItem(item.id, {
           interactiveState: { ...(item.interactiveState || {}), isOpen: !curOpen },
         });
-      } else if (info.kind === 'sit' || info.kind === 'lie') {
-        if (posture && posture.itemId === item.id) {
-          setPosture(null);
-        } else {
-          if (cameraPreset !== 'fpv') {
-            prevCutawayRef.current = cutawayWalls;
-            setCutawayWalls(false);
-            setSelectedId(null);
-            setCameraPreset('fpv');
-          }
+      } else if ((info.kind === 'sit' || info.kind === 'lie') && isFpv) {
+        // Sitting / lying down is First Person ONLY; getting up is Space ONLY!
+        if (!posture || posture.itemId !== item.id) {
           setPosture({ itemId: item.id, kind: info.kind });
         }
       }
     },
-    [posture, updateItem, cameraPreset, cutawayWalls]
+    [posture, updateItem, isFpv]
   );
 
-  // 2-Second Hold Left-Click Interact handlers (cancels cleanly if user drags > 12px to orbit/look!)
+  // 1-Second Hold Left-Click Interact handlers (First Person ONLY; radial ring renders at mouse cursor!)
   const cancelHoldInteract = useCallback(() => {
     if (holdRafRef.current !== null) {
       cancelAnimationFrame(holdRafRef.current);
@@ -669,19 +720,16 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
   }, []);
 
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    if (e.button !== 0 || isDraggingGizmo || placingStaple) return;
-    const canInteractNow = Boolean(activeInteractItem || posture);
-    if (!canInteractNow) return;
+    if (!isFpv || e.button !== 0 || isDraggingGizmo || placingItem) return;
+    if (!activeInteractItem) return;
 
     const startX = e.clientX;
     const startY = e.clientY;
     const startTime = performance.now();
     holdStartRef.current = { time: startTime, x: startX, y: startY, active: true };
-    if (!isFpv) {
-      setHoldPos({ x: startX, y: startY });
-    }
+    setHoldPos({ x: startX, y: startY });
 
-    const HOLD_MS = 2000;
+    const HOLD_MS = 1000;
     const tick = () => {
       const st = holdStartRef.current;
       if (!st || !st.active) return;
@@ -731,8 +779,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
         selectedItem.position[2] + 0.35,
       ],
     };
-    addItemToRoom(copy);
-  }, [selectedItem, addItemToRoom]);
+    startPlacingItem(copy);
+  }, [selectedItem, startPlacingItem]);
 
   // Keyboard shortcuts (including Interact key, default 'e')
   useEffect(() => {
@@ -753,23 +801,32 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
       const keyNorm = e.key === ' ' ? 'space' : e.key.toLowerCase();
       const interactBind = (sceneSettings.interactKey || 'e').toLowerCase();
 
-      if (keyNorm === interactBind && (activeInteractItem || posture)) {
+      // Interact key ONLY works in First Person when aiming at an interactive object (never stands up!)
+      if (isFpv && keyNorm === interactBind && activeInteractItem) {
         e.preventDefault();
         handleInteractWithItem(activeInteractItem);
         return;
       }
 
       if (e.key === 'Escape') {
-        if (posture) {
-          setPosture(null);
+        if (placingItem) {
+          setPlacingItem(null);
+          return;
+        }
+        if (draggingItemId) {
+          setDraggingItemId(null);
           return;
         }
         if (showSceneSettings) {
           setShowSceneSettings(false);
           return;
         }
-        setPlacingStaple(null);
         setSelectedId(null);
+      } else if (placingItem && (e.key === 'r' || e.key === 'R')) {
+        // Rotate placement ghost cleanly while placing!
+        e.preventDefault();
+        const step = e.shiftKey ? Math.PI / 4 : Math.PI / 2;
+        setPlacingItem((prev) => (prev ? { ...prev, rotationY: prev.rotationY + step } : null));
       } else if (!isFpv && (e.key === 'g' || e.key === 'G')) {
         setTransformMode('translate');
       } else if (!isFpv && (e.key === 'r' || e.key === 'R')) {
@@ -788,20 +845,14 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
     handleUndo,
     sceneSettings.interactKey,
     activeInteractItem,
-    posture,
+    placingItem,
+    draggingItemId,
     handleInteractWithItem,
     showSceneSettings,
     isFpv,
   ]);
 
   const handleStapleClick = (tpl: StapleTemplate) => {
-    setMobilePanelOpen(false);
-    if (tpl.mountType === 'wall') {
-      // Enter wall-snap placement mode OR auto-snap on first wall click
-      setPlacingStaple(tpl);
-      setSelectedId(null);
-      return;
-    }
     const item: RoomItem = {
       id: `item-${Date.now()}`,
       name: tpl.name,
@@ -818,60 +869,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
       mountType: tpl.mountType,
       elevation: tpl.elevation,
     };
-    addItemToRoom(item);
-  };
-
-  const handleWallClick = (wallIndex: number, point: THREE.Vector3, seg: WallSegment) => {
-    if (!placingStaple) return;
-
-    // Orient item so its front (+Z) faces inward along the wall's inward normal!
-    const rotY = Math.atan2(seg.normalX, seg.normalZ);
-    const inset =
-      placingStaple.kind === 'door' || placingStaple.kind === 'window'
-        ? -0.02 // sit flush inside wall plane
-        : placingStaple.dimensions.depth / 2 + 0.015; // sit cleanly against inner face
-
-    const elev =
-      placingStaple.kind === 'door'
-        ? 0
-        : placingStaple.elevation ?? Math.min(1.25, project.room.wallHeight * 0.45);
-
-    // Project click point onto wall line so it's perfectly flush
-    const dx = seg.end.x - seg.start.x;
-    const dz = seg.end.y - seg.start.y;
-    const lenSq = dx * dx + dz * dz || 1;
-    let t = ((point.x - seg.start.x) * dx + (point.z - seg.start.y) * dz) / lenSq;
-    const margin = Math.min(0.45, (placingStaple.dimensions.width / 2 + 0.08) / seg.length);
-    t = Math.max(margin, Math.min(1 - margin, t));
-
-    const px = seg.start.x + dx * t + seg.normalX * inset;
-    const pz = seg.start.y + dz * t + seg.normalZ * inset;
-
-    const item: RoomItem = {
-      id: `item-${Date.now()}`,
-      name: placingStaple.name,
-      kind: placingStaple.kind,
-      subtype: placingStaple.subtype,
-      position: [Number(px.toFixed(3)), elev, Number(pz.toFixed(3))],
-      rotationY: rotY,
-      dimensions: { ...placingStaple.dimensions },
-      color: placingStaple.color,
-      secondaryColor: placingStaple.secondaryColor,
-      mountType: 'wall',
-      wallIndex,
-      elevation: elev,
-    };
-
-    addItemToRoom(item);
-    setPlacingStaple(null);
-  };
-
-  const handleQuickPlaceWallItem = () => {
-    if (!placingStaple) return;
-    const segs = computeWallSegments(project.room.points);
-    if (segs.length === 0) return;
-    const seg = segs[0];
-    handleWallClick(seg.index, new THREE.Vector3(seg.midX, 1, seg.midZ), seg);
+    startPlacingItem(item);
   };
 
   const formatDim = (m: number) =>
@@ -933,8 +931,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           {(
             [
               { id: 'orbit', label: '3D Orbit', icon: <Camera className="w-3 h-3" /> },
-              { id: 'top', label: 'Top', icon: <Camera className="w-3 h-3" /> },
-              { id: 'eye', label: 'Eye', icon: <Camera className="w-3 h-3" /> },
+              { id: 'blueprint', label: 'Blueprint', icon: <Ruler className="w-3 h-3" /> },
               { id: 'fpv', label: 'First Person', icon: <Footprints className="w-3 h-3" /> },
             ] as const
           ).map((cam) => (
@@ -1054,10 +1051,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
       <div className="xl:hidden flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 border-b border-slate-200 dark:border-white/[0.08] bg-white/90 dark:bg-[#0e1017]/90 overflow-x-auto shrink-0 z-20">
         {(
           [
-            { id: 'orbit', label: 'Orbit' },
-            { id: 'top', label: 'Top' },
-            { id: 'eye', label: 'Eye' },
-            { id: 'fpv', label: 'Walk' },
+            { id: 'orbit', label: '3D Orbit' },
+            { id: 'blueprint', label: 'Blueprint' },
+            { id: 'fpv', label: 'First Person' },
           ] as const
         ).map((cam) => (
           <button
@@ -1072,6 +1068,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300'
             }`}
           >
+            {cam.id === 'blueprint' && <Ruler className="w-3 h-3" />}
             {cam.id === 'fpv' && <Footprints className="w-3 h-3" />}
             {cam.label}
           </button>
@@ -1212,7 +1209,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       {ARCHITECTURAL_STAPLES.filter((s) => s.group === grp).map((tpl) => {
-                        const isPlacing = placingStaple?.name === tpl.name;
+                        const isPlacing = placingItem?.name === tpl.name;
                         return (
                           <button
                             key={tpl.name}
@@ -1254,7 +1251,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                           <button
                             key={it.id}
                             type="button"
-                            onClick={() => setSelectedId(it.id)}
+                            onClick={() => {
+                              if (!isFpv) setSelectedId(it.id);
+                            }}
                             className={`px-2 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition ${
                               selectedId === it.id
                                 ? 'bg-indigo-600 text-white'
@@ -1363,12 +1362,14 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           </div>
         </aside>
 
-        {/* Center 3D Viewport */}
+        {/* Center Viewport (2D Architectural Blueprint OR 3D Canvas) */}
         <main
           className={`flex-1 relative min-w-0 select-none ${
-            sceneSettings.environment === 'studio'
-              ? 'bg-gradient-to-b from-[#dde3ec] to-[#c7d0dd] dark:from-[#121622] dark:to-[#08090d]'
-              : 'bg-[#090d16]'
+            isBlueprint
+              ? 'bg-white'
+              : sceneSettings.environment === 'studio'
+                ? 'bg-gradient-to-b from-[#dde3ec] to-[#c7d0dd] dark:from-[#121622] dark:to-[#08090d]'
+                : 'bg-[#090d16]'
           }`}
           onPointerDown={handleViewportPointerDown}
           onPointerMove={handleViewportPointerMove}
@@ -1386,7 +1387,13 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             />
           )}
 
-          {(() => {
+          {isBlueprint ? (
+            <BlueprintView2D
+              project={project}
+              selectedId={selectedId}
+              onSelectItem={(id) => setSelectedId(id)}
+            />
+          ) : (() => {
             // Compute dynamic directional sun position & warmth color
             const az = (sceneSettings.sunAzimuth * Math.PI) / 180;
             const el = (sceneSettings.sunElevation * Math.PI) / 180;
@@ -1421,7 +1428,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 shadows={sceneSettings.shadowsEnabled}
                 camera={{ position: [5.6, 4.4, 5.8], fov: sceneSettings.fov }}
                 onPointerMissed={() => {
-                  if (!placingStaple && !isFpv) setSelectedId(null);
+                  if (!placingItem && !draggingItemId && !isFpv) setSelectedId(null);
                 }}
               >
                 <CameraRigAndWasd
@@ -1429,9 +1436,6 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   presetTrigger={presetTrigger}
                   wallHeight={project.room.wallHeight}
                   controlsRef={orbitControlsRef}
-                  suppressInteractKey={
-                    activeInteractItem || posture ? sceneSettings.interactKey.toLowerCase() : undefined
-                  }
                 />
 
                 <FirstPersonController
@@ -1439,11 +1443,29 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   fov={sceneSettings.fov}
                   exposure={sceneSettings.exposure}
                   playerHeight={sceneSettings.playerHeight}
+                  roomPoints={project.room.points}
                   posture={posture}
                   items={project.items}
                   onStandUp={() => setPosture(null)}
                   onTargetChange={setFpvTargetId}
-                  onPointerLockChange={setPointerLocked}
+                />
+
+                {/* Live Mouse-Follow Placement Ghost (Stopped by Walls) + Select-Then-Drag Surface Snapper */}
+                <PlacementAndDragController
+                  room={project.room}
+                  placingItem={placingItem}
+                  draggingItem={
+                    draggingItemId
+                      ? project.items.find((i) => i.id === draggingItemId) || null
+                      : null
+                  }
+                  onUpdatePlacing={(patch) =>
+                    setPlacingItem((prev) => (prev ? { ...prev, ...patch } : null))
+                  }
+                  onConfirmPlace={confirmPlacingItem}
+                  onCancelPlace={() => setPlacingItem(null)}
+                  onDragUpdate={updateItemLive}
+                  onDragEnd={() => setDraggingItemId(null)}
                 />
 
                 {/* Dynamic Studio & Outdoor Lighting */}
@@ -1477,14 +1499,24 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   sunElevation={sceneSettings.sunElevation}
                 />
 
-                {/* Room Shell (Floor, Walls, Wallpaper, Ceiling + Crevice Ambient Occlusion) */}
+                {/* Room Shell (Floor, Walls with REAL Door/Window Cutouts, Wallpaper, Ceiling + Crevice AO) */}
                 <RoomShell3D
                   room={project.room}
+                  items={placingItem ? [...project.items, placingItem] : project.items}
                   cutawayWalls={cutawayWalls}
                   aoEnabled={sceneSettings.aoEnabled}
                   aoIntensity={sceneSettings.aoIntensity}
-                  onWallClick={placingStaple ? handleWallClick : undefined}
                 />
+
+                {/* Live Placement Preview Ghost (follows mouse & stops cleanly at walls until clicked!) */}
+                {placingItem && (
+                  <group
+                    position={placingItem.position}
+                    rotation={[0, placingItem.rotationY, 0]}
+                  >
+                    <ArchitecturalItem3D item={placingItem} selected={false} ghost />
+                  </group>
+                )}
 
                 {/* Placed Architectural Items & AI Product 3D Models */}
                 {project.items.map((item) => (
@@ -1494,11 +1526,18 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                     selected={selectedId === item.id}
                     targeted={activeInteractItem?.id === item.id}
                     isFpv={isFpv}
+                    placingActive={Boolean(placingItem)}
+                    surfaceDragging={draggingItemId === item.id}
                     transformMode={transformMode}
                     onSelect={() => {
-                      if (!placingStaple && !isFpv) setSelectedId(item.id);
+                      if (!placingItem && !isFpv) setSelectedId(item.id);
                     }}
-                    onHoverInteract={setHoverInteractId}
+                    onStartSurfaceDrag={() => startSurfaceDrag(item.id)}
+                    onSeatHeightDetected={(seatHeightM) => {
+                      if (item.seatHeight === undefined) {
+                        updateItemLive(item.id, { seatHeight: seatHeightM });
+                      }
+                    }}
                     onTransformChange={(pos, rotY) =>
                       updateItem(item.id, { position: pos, rotationY: rotY })
                     }
@@ -1520,7 +1559,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 <OrbitControls
                   ref={orbitControlsRef}
                   makeDefault
-                  enabled={!isDraggingGizmo && !isFpv}
+                  enabled={!isDraggingGizmo && !draggingItemId && !placingItem && !isFpv}
                   minDistance={1.2}
                   maxDistance={26}
                   maxPolarAngle={Math.PI / 2 - 0.02}
@@ -1530,57 +1569,19 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             );
           })()}
 
-          {/* First-Person Center Crosshair + 2s Hold-Click Progress Ring */}
-          {isFpv && (
-            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-              <div className="relative flex items-center justify-center">
-                {holdProgress > 0 && (
-                  <svg className="w-11 h-11 -rotate-90 absolute" viewBox="0 0 44 44">
-                    <circle
-                      cx="22"
-                      cy="22"
-                      r="18"
-                      fill="none"
-                      stroke="rgba(255,255,255,0.22)"
-                      strokeWidth="3"
-                    />
-                    <circle
-                      cx="22"
-                      cy="22"
-                      r="18"
-                      fill="none"
-                      stroke="#38bdf8"
-                      strokeWidth="3.5"
-                      strokeLinecap="round"
-                      strokeDasharray={113.1}
-                      strokeDashoffset={113.1 * (1 - holdProgress)}
-                    />
-                  </svg>
-                )}
-                <div
-                  className={`rounded-full transition-all ${
-                    activeInteractItem
-                      ? 'w-3 h-3 border-2 border-sky-400 bg-sky-400/30 shadow-[0_0_12px_rgba(56,189,248,0.8)]'
-                      : 'w-2 h-2 bg-white/80 shadow-[0_0_6px_rgba(0,0,0,0.75)]'
-                  }`}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Orbit-mode 2s Hold-Click Progress Ring at Cursor */}
-          {!isFpv && holdProgress > 0 && holdPos && (
+          {/* First-Person 1s Hold-Left-Click Progress Ring at Mouse Cursor (NO center screen dot!) */}
+          {isFpv && holdProgress > 0 && holdPos && (
             <div
               className="pointer-events-none fixed z-50 -translate-x-1/2 -translate-y-1/2"
               style={{ left: holdPos.x, top: holdPos.y }}
             >
-              <svg className="w-12 h-12 -rotate-90" viewBox="0 0 44 44">
+              <svg className="w-11 h-11 -rotate-90" viewBox="0 0 44 44">
                 <circle
                   cx="22"
                   cy="22"
                   r="18"
-                  fill="rgba(15,23,42,0.5)"
-                  stroke="rgba(255,255,255,0.25)"
+                  fill="rgba(15,23,42,0.45)"
+                  stroke="rgba(255,255,255,0.22)"
                   strokeWidth="3"
                 />
                 <circle
@@ -1627,13 +1628,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
               </div>
 
               {posture && (
-                <button
-                  type="button"
-                  onClick={() => setPosture(null)}
-                  className="px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 text-amber-200 font-semibold transition"
-                >
-                  {posture.kind === 'sit' ? 'Stand Up' : 'Get Up'}
-                </button>
+                <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/35 text-amber-200 text-[11px] font-mono font-semibold">
+                  Press SPACE to {posture.kind === 'sit' ? 'Stand Up' : 'Get Up'}
+                </span>
               )}
 
               <button
@@ -1646,52 +1643,61 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             </div>
           )}
 
-          {/* Interactive Prompt Pill (Sit / Lie Down / Turn On TV / Stand Up) */}
-          {(activeInteractItem && activeInteraction) || posture ? (
-            <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-1.5rem)] flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-slate-950/85 backdrop-blur-xl border border-sky-400/40 text-white shadow-2xl text-xs">
+          {/* First-Person ONLY Interactive Prompt Pill (never appears in Orbit!) */}
+          {isFpv && activeInteractItem && activeInteraction && (
+            <div className="pointer-events-none absolute bottom-16 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-1.5rem)] flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-slate-950/85 backdrop-blur-xl border border-sky-400/40 text-white shadow-2xl text-xs">
               <span className="px-2 py-0.5 rounded-md bg-sky-500 text-slate-950 font-mono font-bold uppercase text-[11px]">
                 {sceneSettings.interactKey}
               </span>
               <span className="font-medium truncate">
-                {activeInteractItem && activeInteraction
-                  ? `${activeInteraction.label} — ${activeInteractItem.name}`
-                  : posture?.kind === 'sit'
-                    ? 'Stand Up'
-                    : 'Get Up'}
+                {activeInteraction.label} — {activeInteractItem.name}
               </span>
               <span className="hidden sm:inline text-[10px] text-slate-300 border-l border-white/15 pl-2">
-                or Hold Click (2s)
+                or Hold Left Click (1s)
               </span>
-              <button
-                type="button"
-                onClick={() => handleInteractWithItem(activeInteractItem)}
-                className="px-2.5 py-1 rounded-lg bg-sky-500/25 hover:bg-sky-500/40 text-sky-200 font-semibold transition shrink-0"
-              >
-                {activeInteractItem && activeInteraction
-                  ? activeInteraction.label
-                  : posture?.kind === 'sit'
-                    ? 'Stand'
-                    : 'Get Up'}
-              </button>
             </div>
-          ) : null}
+          )}
 
-          {/* Wall-Placement Banner */}
-          {placingStaple && (
-            <div className="absolute top-3 sm:top-4 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-1.5rem)] px-3.5 sm:px-4 py-2 sm:py-2.5 rounded-2xl bg-indigo-600 text-white shadow-xl shadow-indigo-600/35 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-xs font-medium text-center">
+          {/* First-Person Seated / Lying SPACE-only Prompt Pill (when not aiming at another object) */}
+          {isFpv && posture && !activeInteractItem && (
+            <div className="pointer-events-none absolute bottom-16 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-slate-950/85 backdrop-blur-xl border border-amber-400/40 text-white shadow-2xl text-xs">
+              <span className="px-2 py-0.5 rounded-md bg-amber-400 text-slate-950 font-mono font-bold uppercase text-[11px]">
+                SPACE
+              </span>
+              <span className="font-medium">
+                {posture.kind === 'sit' ? 'Stand Up' : 'Get Up'}
+              </span>
+            </div>
+          )}
+
+          {/* Live Mouse-Follow Placement Banner */}
+          {placingItem && !isBlueprint && !isFpv && (
+            <div className="absolute top-3 sm:top-4 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-1.5rem)] px-3.5 sm:px-4 py-2 sm:py-2.5 rounded-2xl bg-emerald-600 text-white shadow-xl shadow-emerald-600/35 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-xs font-medium text-center">
               <span>
-                Click any wall in 3D to snap <strong>{placingStaple.name}</strong> flush onto it
+                Placing <strong>{placingItem.name}</strong> — move mouse (stops at walls) ·{' '}
+                <strong>R</strong> rotate · <strong>Click</strong> to place
               </span>
               <button
                 type="button"
-                onClick={handleQuickPlaceWallItem}
-                className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 font-semibold transition"
+                onClick={() =>
+                  setPlacingItem((prev) =>
+                    prev ? { ...prev, rotationY: prev.rotationY + Math.PI / 2 } : null
+                  )
+                }
+                className="px-2 py-1 rounded-lg bg-white/20 hover:bg-white/30 font-semibold transition"
               >
-                Auto-Place
+                Rotate 90°
               </button>
               <button
                 type="button"
-                onClick={() => setPlacingStaple(null)}
+                onClick={confirmPlacingItem}
+                className="px-2.5 py-1 rounded-lg bg-white text-emerald-700 hover:bg-emerald-50 font-semibold transition"
+              >
+                Place Here
+              </button>
+              <button
+                type="button"
+                onClick={() => setPlacingItem(null)}
                 className="p-1 rounded-lg hover:bg-white/20"
               >
                 <X className="w-3.5 h-3.5" />
@@ -1699,50 +1705,56 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             </div>
           )}
 
-          {/* Bottom Floating Quick Controls */}
-          <div className="absolute bottom-3 sm:bottom-4 left-1/2 -translate-x-1/2 z-10 max-w-[calc(100%-1.5rem)] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-2xl bg-white/85 dark:bg-[#11141d]/85 backdrop-blur-xl border border-slate-200 dark:border-white/10 shadow-lg text-xs">
-            {isFpv ? (
-              <span className="text-[11px] text-slate-600 dark:text-slate-300 px-1 truncate">
-                WASD Walk · Shift Jog · Drag or Double-Click Look ·{' '}
-                <strong className="uppercase">{sceneSettings.interactKey}</strong> / Hold Click (2s) Interact
-                {pointerLocked ? ' · ESC unlock mouse' : ''}
-              </span>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setTransformMode('translate')}
-                  className={`px-2.5 py-1 rounded-lg flex items-center gap-1 font-medium transition shrink-0 ${
-                    transformMode === 'translate'
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/10'
-                  }`}
-                  title="Move Tool (G)"
-                >
-                  <Move className="w-3.5 h-3.5" /> Move
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTransformMode('rotate')}
-                  className={`px-2.5 py-1 rounded-lg flex items-center gap-1 font-medium transition shrink-0 ${
-                    transformMode === 'rotate'
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/10'
-                  }`}
-                  title="Rotate Tool (R)"
-                >
-                  <RotateCw className="w-3.5 h-3.5" /> Rotate
-                </button>
-                <span className="hidden md:inline text-[11px] text-slate-400 pl-2 border-l border-slate-300 dark:border-white/10 truncate">
-                  WASD move · Q/E up/down · Drag orbit · Hover + {sceneSettings.interactKey.toUpperCase()} / Hold 2s interact
+          {/* Bottom Floating Quick Controls (hidden in Blueprint, which has its own CAD bar) */}
+          {!isBlueprint && (
+            <div className="absolute bottom-3 sm:bottom-4 left-1/2 -translate-x-1/2 z-10 max-w-[calc(100%-1.5rem)] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-2xl bg-white/85 dark:bg-[#11141d]/85 backdrop-blur-xl border border-slate-200 dark:border-white/10 shadow-lg text-xs">
+              {isFpv ? (
+                <span className="text-[11px] text-slate-600 dark:text-slate-300 px-1 truncate">
+                  WASD Walk · Shift Jog · Hold Right-Click Look ·{' '}
+                  <strong className="uppercase">{sceneSettings.interactKey}</strong> / Hold Left-Click (1s) Interact ·{' '}
+                  <strong>SPACE</strong> Stand Up
                 </span>
-              </>
-            )}
-          </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setTransformMode('translate')}
+                    className={`px-2.5 py-1 rounded-lg flex items-center gap-1 font-medium transition shrink-0 ${
+                      transformMode === 'translate'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/10'
+                    }`}
+                    title="Move Tool (G)"
+                  >
+                    <Move className="w-3.5 h-3.5" /> Move
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTransformMode('rotate')}
+                    className={`px-2.5 py-1 rounded-lg flex items-center gap-1 font-medium transition shrink-0 ${
+                      transformMode === 'rotate'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/10'
+                    }`}
+                    title="Rotate Tool (R)"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" /> Rotate
+                  </button>
+                  <span className="hidden md:inline text-[11px] text-slate-400 pl-2 border-l border-slate-300 dark:border-white/10 truncate">
+                    Click to select → Hold & drag across floor or onto walls · WASD move · Right-drag pan
+                  </span>
+                </>
+              )}
+            </div>
+          )}
 
-          {/* Right Floating Item Inspector (Bottom sheet on phones, floating card on sm+) */}
-          {selectedItem && (
-            <div className="absolute inset-x-3 bottom-16 max-h-[45dvh] sm:inset-x-auto sm:top-4 sm:right-4 sm:bottom-auto sm:w-72 sm:max-h-[calc(100%-5.5rem)] z-20 overflow-y-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#11141d]/95 backdrop-blur-xl shadow-2xl p-3.5 sm:p-4 flex flex-col gap-3">
+          {/* Right Floating Item Selection Menu (NEVER exists in First Person!) */}
+          {selectedItem && !isFpv && (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="absolute inset-x-3 bottom-16 max-h-[48dvh] sm:inset-x-auto sm:top-4 sm:right-4 sm:bottom-auto sm:w-72 sm:max-h-[calc(100%-5.5rem)] z-20 overflow-y-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#11141d]/95 backdrop-blur-xl shadow-2xl p-3.5 sm:p-4 flex flex-col gap-3 select-text"
+            >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <input
@@ -1781,19 +1793,21 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 </div>
               )}
 
-              {/* Action Buttons */}
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateItem(selectedItem.id, {
-                      rotationY: selectedItem.rotationY + Math.PI / 2,
-                    })
-                  }
-                  className="py-1.5 px-2 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/10 text-[11px] font-medium flex items-center justify-center gap-1"
-                >
-                  <RotateCw className="w-3 h-3" /> 90°
-                </button>
+              {/* Action Buttons (Rotate hidden on Doors/Windows because they lock strictly to walls!) */}
+              <div className={`grid ${selectedItem.kind === 'door' || selectedItem.kind === 'window' ? 'grid-cols-2' : 'grid-cols-3'} gap-1.5`}>
+                {selectedItem.kind !== 'door' && selectedItem.kind !== 'window' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateItem(selectedItem.id, {
+                        rotationY: selectedItem.rotationY + Math.PI / 2,
+                      })
+                    }
+                    className="py-1.5 px-2 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/10 text-[11px] font-medium flex items-center justify-center gap-1"
+                  >
+                    <RotateCw className="w-3 h-3" /> 90°
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={duplicateSelected}
@@ -1809,11 +1823,16 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   <Trash2 className="w-3 h-3" /> Delete
                 </button>
               </div>
+              {(selectedItem.kind === 'door' || selectedItem.kind === 'window') && (
+                <div className="text-[10.5px] text-indigo-600 dark:text-indigo-300 bg-indigo-500/10 border border-indigo-500/20 rounded-lg px-2.5 py-1.5">
+                  Locked strictly to walls — hold &amp; drag directly on this {selectedItem.kind} to slide along any wall.
+                </div>
+              )}
 
-              {/* Interactive Action Button (TV On/Off, Sit, Lie Down, Door, Light) */}
+              {/* Selection Menu Toggle Button (TV / Light / Door ONLY — Sit & Lie are First-Person ONLY!) */}
               {(() => {
                 const info = detectItemInteraction(selectedItem);
-                if (!info) return null;
+                if (!info || info.kind === 'sit' || info.kind === 'lie') return null;
                 return (
                   <button
                     type="button"
@@ -1824,15 +1843,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                         : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-600 dark:text-sky-300 border border-sky-500/30'
                     }`}
                   >
-                    {info.kind === 'tv' ? (
-                      <Power className="w-3.5 h-3.5" />
-                    ) : info.kind === 'sit' ? (
-                      <Armchair className="w-3.5 h-3.5" />
-                    ) : info.kind === 'lie' ? (
-                      <Bed className="w-3.5 h-3.5" />
-                    ) : (
-                      <Power className="w-3.5 h-3.5" />
-                    )}
+                    <Power className="w-3.5 h-3.5" />
                     {info.label}
                   </button>
                 );
@@ -1973,8 +1984,23 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 );
               })()}
 
-              {/* Elevation slider for wall-mounted items */}
-              {selectedItem.mountType === 'wall' && (
+              {/* Auto-Detected Seat Height Readout (for realistic First-Person sitting eye level!) */}
+              {isSeatItem(selectedItem) && (
+                <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px]">
+                  <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                    Detected Seat Height
+                  </span>
+                  <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-200">
+                    {formatLength(
+                      selectedItem.seatHeight ?? Math.max(0.36, Math.min(0.52, selectedItem.dimensions.height * 0.52)),
+                      project.unit
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {/* Elevation slider for wall-mounted items (hidden on Doors which stay flush on floor!) */}
+              {selectedItem.mountType === 'wall' && selectedItem.kind !== 'door' && (
                 <div>
                   <div className="flex justify-between text-[11px] mb-1">
                     <span className="text-slate-400">Wall Height (Elevation)</span>
@@ -1998,34 +2024,114 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 </div>
               )}
 
-              {/* Color Finish Editor */}
-              <div className="flex items-center justify-between pt-1 border-t border-slate-200 dark:border-white/10">
-                <span className="text-xs text-slate-500 dark:text-slate-300">Primary Color</span>
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-mono text-slate-400">{selectedItem.color}</span>
-                  <input
-                    type="color"
-                    value={selectedItem.color}
-                    onChange={(e) => {
-                      const nextHex = e.target.value;
-                      updateItem(selectedItem.id, {
-                        color: nextHex,
-                        blueprint: selectedItem.blueprint
-                          ? {
-                              ...selectedItem.blueprint,
-                              parts: selectedItem.blueprint.parts.map((pt) =>
-                                pt.color.toLowerCase() === selectedItem.color.toLowerCase()
-                                  ? { ...pt, color: nextHex }
-                                  : pt
-                              ),
-                            }
-                          : undefined,
-                      });
-                    }}
-                    className="w-6 h-6 rounded border border-slate-300 dark:border-white/20"
-                  />
-                </div>
-              </div>
+              {/* Per-Part Color Customization (Doors, Windows, TVs, Art, Mirrors, Rugs, Lights) */}
+              {(() => {
+                const editableParts = getEditablePartsForItem(selectedItem);
+                if (editableParts.length > 0) {
+                  const getPartPresets = (key: string) => {
+                    if (key === 'hardware') {
+                      return ['#c9a55b', '#1c1e24', '#b8bec8', '#8c6239', '#e2d9c8'];
+                    }
+                    if (key === 'glass') {
+                      return ['#d6ecff', '#eef7ff', '#bfd8e8', '#334155', '#e5e7eb'];
+                    }
+                    return ['#f2efe9', '#ded6cb', '#b88f62', '#6b4930', '#23262e', '#2f4858', '#4f6d5a'];
+                  };
+
+                  return (
+                    <div className="pt-2 border-t border-slate-200 dark:border-white/10 flex flex-col gap-2.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Editable Part Colors
+                      </div>
+                      {editableParts.map((part) => {
+                        const curColor = selectedItem.partColors?.[part.key] || part.defaultColor(selectedItem);
+                        const setPartColor = (nextHex: string) => {
+                          updateItem(selectedItem.id, {
+                            partColors: {
+                              ...(selectedItem.partColors || {}),
+                              [part.key]: nextHex,
+                            },
+                            ...(part.key === 'panel' ||
+                            part.key === 'frame' ||
+                            part.key === 'bezel' ||
+                            part.key === 'primary' ||
+                            part.key === 'accent'
+                              ? { color: nextHex }
+                              : {}),
+                          });
+                        };
+                        return (
+                          <div key={part.key} className="flex flex-col gap-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-slate-700 dark:text-slate-200 truncate">
+                                {part.label}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[10px] font-mono text-slate-400">
+                                  {curColor.toUpperCase()}
+                                </span>
+                                <input
+                                  type="color"
+                                  value={curColor}
+                                  onChange={(e) => setPartColor(e.target.value)}
+                                  className="w-6 h-6 rounded border border-slate-300 dark:border-white/20 cursor-pointer"
+                                />
+                              </div>
+                            </div>
+                            {/* 1-Click Architectural Finish Swatches */}
+                            <div className="flex items-center gap-1">
+                              {getPartPresets(part.key).map((hex) => (
+                                <button
+                                  key={hex}
+                                  type="button"
+                                  title={`${part.label}: ${hex}`}
+                                  onClick={() => setPartColor(hex)}
+                                  className={`w-5 h-5 rounded-md border transition ${
+                                    curColor.toLowerCase() === hex.toLowerCase()
+                                      ? 'ring-2 ring-indigo-500 scale-105 border-white'
+                                      : 'border-black/20 dark:border-white/20 hover:scale-110'
+                                  }`}
+                                  style={{ backgroundColor: hex }}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="flex items-center justify-between pt-1 border-t border-slate-200 dark:border-white/10">
+                    <span className="text-xs text-slate-500 dark:text-slate-300">Primary Color</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-mono text-slate-400">{selectedItem.color}</span>
+                      <input
+                        type="color"
+                        value={selectedItem.color}
+                        onChange={(e) => {
+                          const nextHex = e.target.value;
+                          updateItem(selectedItem.id, {
+                            color: nextHex,
+                            blueprint: selectedItem.blueprint
+                              ? {
+                                  ...selectedItem.blueprint,
+                                  parts: selectedItem.blueprint.parts.map((pt) =>
+                                    pt.color.toLowerCase() === selectedItem.color.toLowerCase()
+                                      ? { ...pt, color: nextHex }
+                                      : pt
+                                  ),
+                                }
+                              : undefined,
+                          });
+                        }}
+                        className="w-6 h-6 rounded border border-slate-300 dark:border-white/20"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Quick Active Palette Swatches */}
               {activePalette && (
@@ -2037,9 +2143,19 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                         key={idx}
                         type="button"
                         title={c.name}
-                        onClick={() =>
+                        onClick={() => {
+                          const parts = getEditablePartsForItem(selectedItem);
+                          const primaryKey = parts[0]?.key;
                           updateItem(selectedItem.id, {
                             color: c.hex,
+                            ...(primaryKey
+                              ? {
+                                  partColors: {
+                                    ...(selectedItem.partColors || {}),
+                                    [primaryKey]: c.hex,
+                                  },
+                                }
+                              : {}),
                             blueprint: selectedItem.blueprint
                               ? {
                                   ...selectedItem.blueprint,
@@ -2050,8 +2166,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                                   ),
                                 }
                               : undefined,
-                          })
-                        }
+                          });
+                        }}
                         className="w-6 h-6 rounded-md border border-black/20 dark:border-white/20 hover:scale-110 transition"
                         style={{ backgroundColor: c.hex }}
                       />

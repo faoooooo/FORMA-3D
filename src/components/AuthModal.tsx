@@ -12,7 +12,7 @@ import {
   Box,
 } from 'lucide-react';
 import type { AuthUser } from '../../shared/types';
-import { apiLogin, apiRegister, type AuthStorageMode } from '../lib/authApi';
+import { apiAuthStatus, apiLogin, apiRegister, type AuthStorageMode } from '../lib/authApi';
 
 interface AuthModalProps {
   initialMode?: 'login' | 'register';
@@ -40,6 +40,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [importGuest, setImportGuest] = useState(guestProjectCount > 0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [ephemeralWarning, setEphemeralWarning] = useState(false);
+
+  React.useEffect(() => {
+    apiAuthStatus().then((s) => {
+      if (s.ok && !s.persistent) setEphemeralWarning(true);
+    });
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -204,6 +211,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {guestProjectCount === 1 ? 'project' : 'projects'} into this account
               </span>
             </label>
+          )}
+
+          {ephemeralWarning && (
+            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-600 dark:text-amber-200 leading-snug">
+              <strong>Vercel Cloud DB not linked yet:</strong> Link free <strong>Upstash Redis</strong> in Vercel Storage (adds <code>KV_REST_API_URL</code> &amp; <code>KV_REST_API_TOKEN</code>) so accounts persist permanently across devices &amp; sessions.
+            </div>
           )}
 
           {error && (

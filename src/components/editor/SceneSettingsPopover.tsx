@@ -211,7 +211,7 @@ export const SceneSettingsPopover: React.FC<SceneSettingsPopoverProps> = ({
               />
               <div className="flex justify-between text-[10px] text-slate-400 font-mono mt-0.5">
                 <span>{formatLength(1.25, unit)}</span>
-                <span>{formatLength(1.7, unit)} avg</span>
+                <span>{formatLength(1.83, unit)} default</span>
                 <span>{formatLength(2.1, unit)}</span>
               </div>
             </div>
@@ -220,10 +220,10 @@ export const SceneSettingsPopover: React.FC<SceneSettingsPopoverProps> = ({
             <div className="pt-2 border-t border-slate-200 dark:border-white/10">
               <div className="flex items-center justify-between mb-1.5">
                 <span className="font-medium text-slate-600 dark:text-slate-300">Interact Key</span>
-                <span className="text-[10px] text-slate-400">+ Hold Left Click (2s)</span>
+                <span className="text-[10px] text-slate-400">+ Hold Left Click (1s)</span>
               </div>
-              <div className="grid grid-cols-4 gap-1.5">
-                {['e', 'f', 'g', 'space'].map((k) => (
+              <div className="grid grid-cols-3 gap-1.5">
+                {['e', 'f', 'g'].map((k) => (
                   <button
                     key={k}
                     type="button"

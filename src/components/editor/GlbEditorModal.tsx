@@ -17,13 +17,17 @@ import {
   Loader2,
   MousePointer,
   Trash2,
+  Layers,
+  Eye,
+  EyeOff,
+  Scissors,
 } from 'lucide-react';
 import type { ColorPalette } from '../../../shared/types';
 import { formatLength } from '../../../shared/geometry';
 import { apiUploadGlb } from '../../lib/api';
 import { resolveModelLoadUrl, saveGlbToBrowser } from '../../lib/modelStore';
 
-type EditorTool = 'orbit' | 'crop' | 'erase' | 'bucket' | 'brush';
+type EditorTool = 'orbit' | 'parts' | 'crop' | 'erase' | 'bucket' | 'brush';
 
 interface EditableMeshBundle {
   group: THREE.Group;
@@ -38,9 +42,15 @@ interface TextureCanvasInfo {
   flipY: boolean;
 }
 
+interface PartSnapshot {
+  name: string;
+  geometry: THREE.BufferGeometry;
+  canvas: ImageData;
+  visible: boolean;
+}
+
 interface Snapshot {
-  geometries: THREE.BufferGeometry[];
-  canvases: ImageData[];
+  parts: PartSnapshot[];
   dims: { width: number; depth: number; height: number };
 }
 
@@ -125,7 +135,7 @@ function attachEditableCanvasTexture(mesh: THREE.Mesh): TextureCanvasInfo {
   return { canvas, ctx, texture, flipY };
 }
 
-// Compute tight active world-meter bounding box across all meshes & re-center X/Z=0 and bottom Y=0 WITHOUT stretching!
+// Compute tight active world-meter bounding box across all VISIBLE meshes & re-center X/Z=0 and bottom Y=0 WITHOUT stretching!
 function recenterAndMeasureActiveBounds(group: THREE.Group): {
   width: number;
   depth: number;
@@ -137,7 +147,7 @@ function recenterAndMeasureActiveBounds(group: THREE.Group): {
   const v = new THREE.Vector3();
 
   group.traverse((obj) => {
-    if ((obj as THREE.Mesh).isMesh) {
+    if ((obj as THREE.Mesh).isMesh && obj.visible) {
       const mesh = obj as THREE.Mesh;
       const pos = mesh.geometry.attributes.position;
       if (!pos || pos.count === 0) return;
@@ -381,7 +391,9 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState('');
 
-  const [tool, setTool] = useState<EditorTool>('crop');
+  const [tool, setTool] = useState<EditorTool>('parts');
+  const [selectedPartIdx, setSelectedPartIdx] = useState<number | null>(null);
+  const [partsVersion, setPartsVersion] = useState(0);
   const [paintColor, setPaintColor] = useState('#d8cfc2');
   const [bucketTolerance, setBucketTolerance] = useState(42);
   const [brushRadius, setBrushRadius] = useState(0.08);
@@ -471,6 +483,7 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
             bakedGeom.computeBoundingSphere();
 
             const newMesh = new THREE.Mesh(bakedGeom, origMesh.material);
+            newMesh.name = origMesh.name || `Part ${meshes.length + 1}`;
             newMesh.castShadow = true;
             newMesh.receiveShadow = true;
 
@@ -483,6 +496,8 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
 
         texMapRef.current = texMap;
         meshesRef.current = meshes;
+        setSelectedPartIdx(meshes.length > 0 ? 0 : null);
+        setPartsVersion((v) => v + 1);
         const measured = recenterAndMeasureActiveBounds(cleanGroup);
 
         setBundle({
@@ -510,14 +525,17 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
 
   const pushUndoSnapshot = useCallback(() => {
     if (!bundle) return;
-    const geometries = meshesRef.current.map((m) => m.geometry.clone());
-    const canvases = meshesRef.current.map((m) => {
+    const parts: PartSnapshot[] = meshesRef.current.map((m, i) => {
       const info = texMapRef.current.get(m)!;
-      return info.ctx.getImageData(0, 0, TEX_SIZE, TEX_SIZE);
+      return {
+        name: m.name || `Part ${i + 1}`,
+        geometry: m.geometry.clone(),
+        canvas: info.ctx.getImageData(0, 0, TEX_SIZE, TEX_SIZE),
+        visible: m.visible,
+      };
     });
     undoStackRef.current.push({
-      geometries,
-      canvases,
+      parts,
       dims: { ...bundle.dims },
     });
     if (undoStackRef.current.length > 15) undoStackRef.current.shift();
@@ -527,19 +545,324 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
   const handleUndo = () => {
     const snap = undoStackRef.current.pop();
     if (!snap || !bundle) return;
-    meshesRef.current.forEach((m, idx) => {
+
+    // Clear existing group meshes & rebuild cleanly from snapshot (supports part splits & deletions!)
+    meshesRef.current.forEach((m) => {
+      bundle.group.remove(m);
       m.geometry.dispose();
-      m.geometry = snap.geometries[idx];
-      const info = texMapRef.current.get(m);
-      if (info && snap.canvases[idx]) {
-        info.ctx.putImageData(snap.canvases[idx], 0, 0);
-        info.texture.needsUpdate = true;
-      }
     });
+    const nextMeshes: THREE.Mesh[] = [];
+    const nextTexMap = new Map<THREE.Mesh, TextureCanvasInfo>();
+
+    snap.parts.forEach((ps) => {
+      const m = new THREE.Mesh(ps.geometry, new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.65 }));
+      m.name = ps.name;
+      m.visible = ps.visible;
+      m.castShadow = true;
+      m.receiveShadow = true;
+      const info = attachEditableCanvasTexture(m);
+      info.ctx.putImageData(ps.canvas, 0, 0);
+      info.texture.needsUpdate = true;
+      nextTexMap.set(m, info);
+      nextMeshes.push(m);
+      bundle.group.add(m);
+    });
+
+    meshesRef.current = nextMeshes;
+    texMapRef.current = nextTexMap;
+    setSelectedPartIdx(nextMeshes.length > 0 ? 0 : null);
+    setPartsVersion((v) => v + 1);
+
     const measured = recenterAndMeasureActiveBounds(bundle.group);
     setBundle({ ...bundle, dims: snap.dims, triCount: measured.triCount });
     setUndoCount(undoStackRef.current.length);
     setCrop({ minX: 0, maxX: 1, minY: 0, maxY: 1, minZ: 0, maxZ: 1 });
+  };
+
+  // Helper: split a mesh into N new child parts given per-triangle bucket IDs
+  const commitMeshSplit = (sourceMesh: THREE.Mesh, bucketIds: Int32Array, labelPrefix: string) => {
+    if (!bundle) return;
+    const srcInfo = texMapRef.current.get(sourceMesh);
+    if (!srcInfo) return;
+    const srcImg = srcInfo.ctx.getImageData(0, 0, TEX_SIZE, TEX_SIZE);
+
+    const nonIndexed = sourceMesh.geometry.index
+      ? sourceMesh.geometry.toNonIndexed()
+      : sourceMesh.geometry;
+    const pos = nonIndexed.attributes.position;
+    const norm = nonIndexed.attributes.normal;
+    const uv = nonIndexed.attributes.uv;
+    const triCount = Math.floor(pos.count / 3);
+
+    const buckets = new Map<number, { p: number[]; n: number[]; u: number[] }>();
+    for (let t = 0; t < triCount; t++) {
+      const b = bucketIds[t];
+      let arr = buckets.get(b);
+      if (!arr) {
+        arr = { p: [], n: [], u: [] };
+        buckets.set(b, arr);
+      }
+      for (let k = 0; k < 3; k++) {
+        const vi = t * 3 + k;
+        arr.p.push(pos.getX(vi), pos.getY(vi), pos.getZ(vi));
+        if (norm) arr.n.push(norm.getX(vi), norm.getY(vi), norm.getZ(vi));
+        if (uv) arr.u.push(uv.getX(vi), uv.getY(vi));
+      }
+    }
+
+    // Keep largest parts (up to 12) so tiny stray slivers merge or don't spam list
+    const sorted = Array.from(buckets.values())
+      .filter((b) => b.p.length >= 9)
+      .sort((a, b) => b.p.length - a.p.length)
+      .slice(0, 12);
+    if (sorted.length <= 1) return;
+
+    pushUndoSnapshot();
+
+    const oldIdx = meshesRef.current.indexOf(sourceMesh);
+    bundle.group.remove(sourceMesh);
+    sourceMesh.geometry.dispose();
+
+    const created: THREE.Mesh[] = [];
+    sorted.forEach((b, idx) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(b.p, 3));
+      if (b.n.length === b.p.length) {
+        geo.setAttribute('normal', new THREE.Float32BufferAttribute(b.n, 3));
+      } else {
+        geo.computeVertexNormals();
+      }
+      if (b.u.length === (b.p.length / 3) * 2) {
+        geo.setAttribute('uv', new THREE.Float32BufferAttribute(b.u, 2));
+      }
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+
+      const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.65 }));
+      m.name = `${labelPrefix} ${idx + 1}`;
+      m.castShadow = true;
+      m.receiveShadow = true;
+      const info = attachEditableCanvasTexture(m);
+      info.ctx.putImageData(srcImg, 0, 0);
+      info.texture.needsUpdate = true;
+      texMapRef.current.set(m, info);
+      bundle.group.add(m);
+      created.push(m);
+    });
+
+    const nextMeshes = [...meshesRef.current];
+    if (oldIdx >= 0) {
+      nextMeshes.splice(oldIdx, 1, ...created);
+    } else {
+      nextMeshes.push(...created);
+    }
+    meshesRef.current = nextMeshes;
+    setSelectedPartIdx(oldIdx >= 0 ? oldIdx : 0);
+    setPartsVersion((v) => v + 1);
+    const measured = recenterAndMeasureActiveBounds(bundle.group);
+    setBundle({
+      group: bundle.group,
+      dims: { width: measured.width, depth: measured.depth, height: measured.height },
+      triCount: measured.triCount,
+    });
+  };
+
+  // Split disconnected sub-components of the selected part (e.g. separate legs, cushions, hardware)
+  const handleSplitDisconnectedParts = () => {
+    const target =
+      (selectedPartIdx !== null ? meshesRef.current[selectedPartIdx] : meshesRef.current[0]) || null;
+    if (!target) return;
+    const pos = target.geometry.attributes.position;
+    const triCount = Math.floor(pos.count / 3);
+    if (triCount < 10) return;
+
+    const parent = new Int32Array(triCount);
+    for (let i = 0; i < triCount; i++) parent[i] = i;
+    const find = (a: number): number => {
+      while (parent[a] !== a) {
+        parent[a] = parent[parent[a]];
+        a = parent[a];
+      }
+      return a;
+    };
+    const union = (a: number, b: number) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[ra] = rb;
+    };
+
+    const cellMap = new Map<string, number>();
+    const cellSz = 0.015;
+    for (let t = 0; t < triCount; t++) {
+      for (let k = 0; k < 3; k++) {
+        const vi = t * 3 + k;
+        const key = `${Math.round(pos.getX(vi) / cellSz)},${Math.round(pos.getY(vi) / cellSz)},${Math.round(pos.getZ(vi) / cellSz)}`;
+        const prev = cellMap.get(key);
+        if (prev !== undefined) union(t, prev);
+        else cellMap.set(key, t);
+      }
+    }
+
+    const buckets = new Int32Array(triCount);
+    for (let t = 0; t < triCount; t++) buckets[t] = find(t);
+    commitMeshSplit(target, buckets, 'Part');
+  };
+
+  // Split watertight AI-generated single mesh into distinct color/material regions (k-means in RGB + height!)
+  const handleSplitByColorRegions = (kClusters = 4) => {
+    const target =
+      (selectedPartIdx !== null ? meshesRef.current[selectedPartIdx] : meshesRef.current[0]) || null;
+    if (!target) return;
+    const info = texMapRef.current.get(target);
+    const pos = target.geometry.attributes.position;
+    const uv = target.geometry.attributes.uv;
+    if (!info || !pos || !uv) return;
+    const triCount = Math.floor(pos.count / 3);
+    if (triCount < 20) return;
+
+    const imgData = info.ctx.getImageData(0, 0, TEX_SIZE, TEX_SIZE).data;
+    // Feature vector per triangle: [r, g, b, normY*120]
+    const feats = new Float32Array(triCount * 4);
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < pos.count; i++) {
+      const y = pos.getY(i);
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const spanY = Math.max(0.01, maxY - minY);
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = t * 3;
+      const u = (uv.getX(i0) + uv.getX(i0 + 1) + uv.getX(i0 + 2)) / 3;
+      const v = (uv.getY(i0) + uv.getY(i0 + 1) + uv.getY(i0 + 2)) / 3;
+      const px = Math.max(0, Math.min(TEX_SIZE - 1, Math.floor(u * TEX_SIZE)));
+      const py = Math.max(0, Math.min(TEX_SIZE - 1, Math.floor((info.flipY ? 1 - v : v) * TEX_SIZE)));
+      const pIdx = (py * TEX_SIZE + px) * 4;
+      const cy = (pos.getY(i0) + pos.getY(i0 + 1) + pos.getY(i0 + 2)) / 3;
+      feats[t * 4] = imgData[pIdx];
+      feats[t * 4 + 1] = imgData[pIdx + 1];
+      feats[t * 4 + 2] = imgData[pIdx + 2];
+      feats[t * 4 + 3] = ((cy - minY) / spanY) * 95;
+    }
+
+    // Initialize K evenly spaced centroids
+    const centroids = Array.from({ length: kClusters }, (_, c) => {
+      const sampleT = Math.min(triCount - 1, Math.floor(((c + 0.5) / kClusters) * triCount));
+      return [
+        feats[sampleT * 4],
+        feats[sampleT * 4 + 1],
+        feats[sampleT * 4 + 2],
+        feats[sampleT * 4 + 3],
+      ];
+    });
+
+    const assign = new Int32Array(triCount);
+    for (let iter = 0; iter < 6; iter++) {
+      const sums = Array.from({ length: kClusters }, () => [0, 0, 0, 0, 0]);
+      for (let t = 0; t < triCount; t++) {
+        let bestC = 0;
+        let bestD = Infinity;
+        const r = feats[t * 4];
+        const g = feats[t * 4 + 1];
+        const b = feats[t * 4 + 2];
+        const y = feats[t * 4 + 3];
+        for (let c = 0; c < kClusters; c++) {
+          const dr = r - centroids[c][0];
+          const dg = g - centroids[c][1];
+          const db = b - centroids[c][2];
+          const dy = y - centroids[c][3];
+          const d = dr * dr + dg * dg + db * db + dy * dy;
+          if (d < bestD) {
+            bestD = d;
+            bestC = c;
+          }
+        }
+        assign[t] = bestC;
+        sums[bestC][0] += r;
+        sums[bestC][1] += g;
+        sums[bestC][2] += b;
+        sums[bestC][3] += y;
+        sums[bestC][4] += 1;
+      }
+      for (let c = 0; c < kClusters; c++) {
+        if (sums[c][4] > 0) {
+          centroids[c][0] = sums[c][0] / sums[c][4];
+          centroids[c][1] = sums[c][1] / sums[c][4];
+          centroids[c][2] = sums[c][2] / sums[c][4];
+          centroids[c][3] = sums[c][3] / sums[c][4];
+        }
+      }
+    }
+
+    commitMeshSplit(target, assign, 'Region');
+  };
+
+  const handleRecolorSelectedPart = (hex: string) => {
+    if (selectedPartIdx === null) return;
+    const m = meshesRef.current[selectedPartIdx];
+    const info = m ? texMapRef.current.get(m) : null;
+    if (!m || !info) return;
+    pushUndoSnapshot();
+    info.ctx.fillStyle = hex;
+    info.ctx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
+    info.texture.needsUpdate = true;
+    setPartsVersion((v) => v + 1);
+  };
+
+  const handleTogglePartVisibility = (idx: number) => {
+    if (!bundle) return;
+    const m = meshesRef.current[idx];
+    if (!m) return;
+    pushUndoSnapshot();
+    m.visible = !m.visible;
+    const measured = recenterAndMeasureActiveBounds(bundle.group);
+    setBundle({
+      group: bundle.group,
+      dims: { width: measured.width, depth: measured.depth, height: measured.height },
+      triCount: measured.triCount,
+    });
+    setPartsVersion((v) => v + 1);
+  };
+
+  const handleNudgeSelectedPart = (dx: number, dy: number, dz: number) => {
+    if (!bundle || selectedPartIdx === null) return;
+    const m = meshesRef.current[selectedPartIdx];
+    if (!m) return;
+    pushUndoSnapshot();
+    const pos = m.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      pos.setXYZ(i, pos.getX(i) + dx, pos.getY(i) + dy, pos.getZ(i) + dz);
+    }
+    pos.needsUpdate = true;
+    m.geometry.computeBoundingBox();
+    m.geometry.computeBoundingSphere();
+    const measured = recenterAndMeasureActiveBounds(bundle.group);
+    setBundle({
+      group: bundle.group,
+      dims: { width: measured.width, depth: measured.depth, height: measured.height },
+      triCount: measured.triCount,
+    });
+    setPartsVersion((v) => v + 1);
+  };
+
+  const handleDeleteSelectedPart = () => {
+    if (!bundle || selectedPartIdx === null || meshesRef.current.length <= 1) return;
+    const m = meshesRef.current[selectedPartIdx];
+    if (!m) return;
+    pushUndoSnapshot();
+    bundle.group.remove(m);
+    m.geometry.dispose();
+    texMapRef.current.delete(m);
+    meshesRef.current = meshesRef.current.filter((_, i) => i !== selectedPartIdx);
+    setSelectedPartIdx(meshesRef.current.length > 0 ? Math.min(selectedPartIdx, meshesRef.current.length - 1) : null);
+    const measured = recenterAndMeasureActiveBounds(bundle.group);
+    setBundle({
+      group: bundle.group,
+      dims: { width: measured.width, depth: measured.depth, height: measured.height },
+      triCount: measured.triCount,
+    });
+    setPartsVersion((v) => v + 1);
   };
 
   // APPLY 3D CROP: Physically removes cropped triangles & shrinks active real-world W×D×H box so remaining model NEVER stretches!
@@ -705,10 +1028,19 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
   const handleMeshPointerDown = (e: ThreeEvent<PointerEvent>) => {
     if (tool === 'orbit' || tool === 'crop' || !bundle) return;
     e.stopPropagation();
+
+    const hitMesh = e.object as THREE.Mesh;
+    if (tool === 'parts') {
+      const idx = meshesRef.current.indexOf(hitMesh);
+      if (idx >= 0) {
+        setSelectedPartIdx(idx);
+      }
+      return;
+    }
+
     setIsPointerDown(true);
     pushUndoSnapshot();
 
-    const hitMesh = e.object as THREE.Mesh;
     if (tool === 'erase') {
       applyEraseAtPoint(e.point.clone());
     } else if (tool === 'bucket' && e.uv) {
@@ -721,7 +1053,7 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
   };
 
   const handleMeshPointerMove = (e: ThreeEvent<PointerEvent>) => {
-    if (tool === 'orbit' || tool === 'crop' || !bundle) return;
+    if (tool === 'orbit' || tool === 'crop' || tool === 'parts' || !bundle) return;
     e.stopPropagation();
     setHoverPoint(e.point.clone());
     if (!isPointerDown) return;
@@ -739,11 +1071,15 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
     if (!bundle) return;
     setSaving(true);
     try {
-      // Re-measure final tight active dimensions (in real meters, unstretched!)
-      const finalMeasured = recenterAndMeasureActiveBounds(bundle.group);
+      // Remove hidden parts cleanly before exporting binary .GLB
+      const exportGroup = new THREE.Group();
+      meshesRef.current.forEach((m) => {
+        if (m.visible) exportGroup.add(m.clone(true));
+      });
+      const finalMeasured = recenterAndMeasureActiveBounds(exportGroup);
 
       const exporter = new GLTFExporter();
-      const glbArrayBuffer = (await exporter.parseAsync(bundle.group, {
+      const glbArrayBuffer = (await exporter.parseAsync(exportGroup, {
         binary: true,
       })) as ArrayBuffer;
 
@@ -851,14 +1187,15 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
               <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
                 Editing Tool
               </div>
-              <div className="grid grid-cols-5 gap-1">
+              <div className="grid grid-cols-6 gap-1">
                 {(
                   [
-                    { id: 'orbit', label: 'Orbit', icon: <MousePointer className="w-4 h-4" /> },
-                    { id: 'crop', label: 'Crop', icon: <Crop className="w-4 h-4" /> },
-                    { id: 'erase', label: 'Erase', icon: <Eraser className="w-4 h-4" /> },
-                    { id: 'bucket', label: 'Bucket', icon: <PaintBucket className="w-4 h-4" /> },
-                    { id: 'brush', label: 'Brush', icon: <Paintbrush className="w-4 h-4" /> },
+                    { id: 'orbit', label: 'Orbit', icon: <MousePointer className="w-3.5 h-3.5" /> },
+                    { id: 'parts', label: 'Parts', icon: <Layers className="w-3.5 h-3.5" /> },
+                    { id: 'crop', label: 'Crop', icon: <Crop className="w-3.5 h-3.5" /> },
+                    { id: 'erase', label: 'Erase', icon: <Eraser className="w-3.5 h-3.5" /> },
+                    { id: 'bucket', label: 'Bucket', icon: <PaintBucket className="w-3.5 h-3.5" /> },
+                    { id: 'brush', label: 'Brush', icon: <Paintbrush className="w-3.5 h-3.5" /> },
                   ] as const
                 ).map((t) => (
                   <button
@@ -894,6 +1231,146 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
                 <div className="text-[10px] text-slate-500 mt-0.5">
                   {bundle.triCount.toLocaleString()} triangles
                 </div>
+              </div>
+            )}
+
+            {/* DISTINCT OBJECT PARTS SELECTOR & SPLITTER */}
+            {tool === 'parts' && bundle && (
+              <div
+                key={partsVersion}
+                className="p-3.5 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.05] flex flex-col gap-3"
+              >
+                <div className="text-xs font-semibold text-indigo-700 dark:text-indigo-200 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5" /> Distinct Model Parts ({meshesRef.current.length})
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                  Click any part in 3D or below to select it. Split fused scans into separate islands or color regions to edit each part independently!
+                </p>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSplitDisconnectedParts}
+                    className="py-1.5 px-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 text-[10.5px] font-semibold flex items-center justify-center gap-1 transition"
+                  >
+                    <Scissors className="w-3 h-3" /> Split Islands
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSplitByColorRegions(4)}
+                    className="py-1.5 px-2 rounded-lg border border-violet-500/30 bg-violet-500/10 hover:bg-violet-500/20 text-violet-600 dark:text-violet-300 text-[10.5px] font-semibold flex items-center justify-center gap-1 transition"
+                  >
+                    <Sparkles className="w-3 h-3" /> Split by Color
+                  </button>
+                </div>
+
+                {/* Selectable Parts List */}
+                <div className="flex flex-col gap-1 max-h-36 overflow-y-auto pr-0.5">
+                  {meshesRef.current.map((m, idx) => {
+                    const isSel = selectedPartIdx === idx;
+                    const tris = Math.floor((m.geometry.attributes.position?.count || 0) / 3);
+                    return (
+                      <div
+                        key={idx}
+                        onClick={() => setSelectedPartIdx(idx)}
+                        className={`px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 cursor-pointer text-xs transition ${
+                          isSel
+                            ? 'bg-indigo-600 text-white shadow-sm'
+                            : 'bg-white/70 dark:bg-white/[0.04] hover:bg-indigo-500/15 text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium truncate">{m.name || `Part ${idx + 1}`}</div>
+                          <div className={`text-[9.5px] font-mono ${isSel ? 'text-indigo-200' : 'text-slate-400'}`}>
+                            {tris.toLocaleString()} tris
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleTogglePartVisibility(idx);
+                          }}
+                          title={m.visible ? 'Hide part' : 'Show part'}
+                          className={`p-1 rounded-md ${
+                            isSel ? 'hover:bg-white/20 text-white' : 'hover:bg-black/10 dark:hover:bg-white/10 text-slate-400'
+                          }`}
+                        >
+                          {m.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Selected Part Actions */}
+                {selectedPartIdx !== null && meshesRef.current[selectedPartIdx] && (
+                  <div className="pt-2 border-t border-indigo-500/20 flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                        Paint Selected Part
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="color"
+                          value={paintColor}
+                          onChange={(e) => setPaintColor(e.target.value)}
+                          className="w-6 h-6 rounded border border-slate-300 dark:border-white/20"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleRecolorSelectedPart(paintColor)}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold transition"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+
+                    {activePalette && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {activePalette.colors.map((c, ci) => (
+                          <button
+                            key={ci}
+                            type="button"
+                            title={`Paint part ${c.name}`}
+                            onClick={() => {
+                              setPaintColor(c.hex);
+                              handleRecolorSelectedPart(c.hex);
+                            }}
+                            className="w-5 h-5 rounded-md border border-black/20 dark:border-white/20 hover:scale-110 transition"
+                            style={{ backgroundColor: c.hex }}
+                          />
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Fine Position Nudge */}
+                    <div>
+                      <div className="text-[10px] text-slate-400 mb-1">Nudge Selected Part (±3cm)</div>
+                      <div className="grid grid-cols-6 gap-1 text-[10px] font-mono">
+                        <button type="button" onClick={() => handleNudgeSelectedPart(-0.03, 0, 0)} className="py-1 rounded border border-slate-200 dark:border-white/10 hover:bg-indigo-500/15">-X</button>
+                        <button type="button" onClick={() => handleNudgeSelectedPart(0.03, 0, 0)} className="py-1 rounded border border-slate-200 dark:border-white/10 hover:bg-indigo-500/15">+X</button>
+                        <button type="button" onClick={() => handleNudgeSelectedPart(0, -0.03, 0)} className="py-1 rounded border border-slate-200 dark:border-white/10 hover:bg-indigo-500/15">-Y</button>
+                        <button type="button" onClick={() => handleNudgeSelectedPart(0, 0.03, 0)} className="py-1 rounded border border-slate-200 dark:border-white/10 hover:bg-indigo-500/15">+Y</button>
+                        <button type="button" onClick={() => handleNudgeSelectedPart(0, 0, -0.03)} className="py-1 rounded border border-slate-200 dark:border-white/10 hover:bg-indigo-500/15">-Z</button>
+                        <button type="button" onClick={() => handleNudgeSelectedPart(0, 0, 0.03)} className="py-1 rounded border border-slate-200 dark:border-white/10 hover:bg-indigo-500/15">+Z</button>
+                      </div>
+                    </div>
+
+                    {meshesRef.current.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={handleDeleteSelectedPart}
+                        className="w-full py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete Selected Part & Update Box
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1146,6 +1623,34 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
                     <meshBasicMaterial color="#64748b" wireframe transparent opacity={0.28} />
                   </mesh>
 
+                  {/* Selected Distinct Part Highlight Wireframe */}
+                  {tool === 'parts' &&
+                    selectedPartIdx !== null &&
+                    meshesRef.current[selectedPartIdx] &&
+                    meshesRef.current[selectedPartIdx].visible &&
+                    (() => {
+                      const m = meshesRef.current[selectedPartIdx];
+                      m.geometry.computeBoundingBox();
+                      const bb = m.geometry.boundingBox;
+                      if (!bb || bb.isEmpty()) return null;
+                      const sz = new THREE.Vector3();
+                      const ct = new THREE.Vector3();
+                      bb.getSize(sz);
+                      bb.getCenter(ct);
+                      return (
+                        <mesh position={[ct.x, ct.y, ct.z]}>
+                          <boxGeometry
+                            args={[
+                              Math.max(0.02, sz.x + 0.02),
+                              Math.max(0.02, sz.y + 0.02),
+                              Math.max(0.02, sz.z + 0.02),
+                            ]}
+                          />
+                          <meshBasicMaterial color="#38bdf8" wireframe />
+                        </mesh>
+                      );
+                    })()}
+
                   {/* Live 3D Crop Selection Box */}
                   {tool === 'crop' && isCropDirty && (
                     <mesh position={[cropCenterX, cropCenterY, cropCenterZ]}>
@@ -1182,7 +1687,7 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
 
                   <OrbitControls
                     makeDefault
-                    enabled={tool === 'orbit' || tool === 'crop' || !isPointerDown}
+                    enabled={tool === 'orbit' || tool === 'crop' || tool === 'parts' || !isPointerDown}
                     target={[0, bundle.dims.height * 0.45, 0]}
                   />
                 </Canvas>
@@ -1190,6 +1695,7 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
             )}
 
             <div className="absolute top-2.5 left-2.5 right-2.5 sm:right-auto px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl bg-black/60 backdrop-blur-md text-[10px] sm:text-[11px] text-white truncate">
+              {tool === 'parts' && 'Click any part in 3D to select it, or use Split Islands / Split by Color'}
               {tool === 'crop' && 'Adjust crop sliders, then click Apply Crop'}
               {tool === 'erase' && 'Click or drag on unwanted parts of the mesh to erase triangles'}
               {tool === 'bucket' && 'Click any area on the 3D mesh to flood-fill with selected paint color'}

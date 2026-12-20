@@ -4,17 +4,22 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { ModelTextureAdjustments } from '../../../shared/types';
 import { resolveModelLoadUrl } from '../../lib/modelStore';
 import { applyTextureAdjustmentsToObject } from '../../lib/textureAdjust';
+import { measureSeatHeightFromObject3D } from '../../lib/interactions';
 
 interface GlbModel3DProps {
   url: string;
   targetDimensions: { width: number; depth: number; height: number };
   textureAdjustments?: ModelTextureAdjustments;
+  measureSeat?: boolean;
+  onSeatHeightDetected?: (seatHeightM: number) => void;
 }
 
 export const GlbModel3D: React.FC<GlbModel3DProps> = ({
   url,
   targetDimensions,
   textureAdjustments,
+  measureSeat = false,
+  onSeatHeightDetected,
 }) => {
   const [normalizedScene, setNormalizedScene] = useState<THREE.Group | null>(null);
   const [failed, setFailed] = useState(false);
@@ -78,6 +83,10 @@ export const GlbModel3D: React.FC<GlbModel3DProps> = ({
           wrapper.scale.set(sx, sy, sz);
 
           applyTextureAdjustmentsToObject(wrapper, textureAdjustments);
+          if (measureSeat && onSeatHeightDetected) {
+            const detected = measureSeatHeightFromObject3D(wrapper, targetDimensions);
+            if (detected !== null) onSeatHeightDetected(detected);
+          }
           setNormalizedScene(wrapper);
         },
         undefined,

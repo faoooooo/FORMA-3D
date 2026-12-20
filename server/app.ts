@@ -21,7 +21,7 @@ import {
   loginUser,
   registerUser,
   saveUserProjects,
-  verifySessionToken,
+  verifyLiveUserToken,
 } from './authStore.js';
 import type { Project } from '../shared/types.js';
 
@@ -43,16 +43,50 @@ function getHeaderString(req: express.Request, name: string): string | undefined
   return typeof val === 'string' && val.trim() ? val.trim() : undefined;
 }
 
-function getBearerUser(req: express.Request) {
+function parseCookieValue(req: express.Request, name: string): string | undefined {
+  const raw = req.headers.cookie;
+  if (!raw) return undefined;
+  const parts = raw.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) return decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return undefined;
+}
+
+function setSessionCookie(res: express.Response, token: string) {
+  const secure = IS_VERCEL ? '; Secure' : '';
+  res.setHeader(
+    'Set-Cookie',
+    `forma3d_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secure}`
+  );
+}
+
+function clearSessionCookie(res: express.Response) {
+  const secure = IS_VERCEL ? '; Secure' : '';
+  res.setHeader(
+    'Set-Cookie',
+    `forma3d_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`
+  );
+}
+
+async function getSessionUser(req: express.Request) {
   const auth = getHeaderString(req, 'authorization');
-  if (!auth || !auth.toLowerCase().startsWith('bearer ')) return null;
-  const token = auth.slice(7).trim();
-  return verifySessionToken(token);
+  const bearer = auth && auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : undefined;
+  const cookieToken = parseCookieValue(req, 'forma3d_session');
+  return await verifyLiveUserToken(bearer || cookieToken);
 }
 
 // =========================================================================
 // ACCOUNT AUTH & CLOUD / LOCAL PROJECT SYNC
 // =========================================================================
+app.get('/api/auth/status', (_req, res) => {
+  const storageMode = getAuthStorageMode();
+  res.json({ ok: true, storageMode, persistent: storageMode !== 'ephemeral' });
+});
+
 app.post('/api/auth/register', async (req, res) => {
   try {
     const result = await registerUser({
@@ -61,9 +95,10 @@ app.post('/api/auth/register', async (req, res) => {
       password: String(req.body?.password || ''),
     });
     if (!result.ok) {
-      res.status(400).json(result);
+      res.status(result.status || 400).json(result);
       return;
     }
+    setSessionCookie(res, result.token);
     res.json({ ...result, storageMode: getAuthStorageMode() });
   } catch (err) {
     console.error('Error in /api/auth/register:', err);
@@ -81,6 +116,7 @@ app.post('/api/auth/login', async (req, res) => {
       res.status(401).json(result);
       return;
     }
+    setSessionCookie(res, result.token);
     res.json({ ...result, storageMode: getAuthStorageMode() });
   } catch (err) {
     console.error('Error in /api/auth/login:', err);
@@ -88,8 +124,8 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', (req, res) => {
-  const user = getBearerUser(req);
+app.get('/api/auth/me', async (req, res) => {
+  const user = await getSessionUser(req);
   if (!user) {
     res.status(401).json({ ok: false, error: 'Not signed in.' });
     return;
@@ -98,11 +134,12 @@ app.get('/api/auth/me', (req, res) => {
 });
 
 app.post('/api/auth/logout', (_req, res) => {
+  clearSessionCookie(res);
   res.json({ ok: true });
 });
 
 app.get('/api/projects', async (req, res) => {
-  const user = getBearerUser(req);
+  const user = await getSessionUser(req);
   if (!user) {
     res.status(401).json({ ok: false, error: 'Authentication required.' });
     return;
@@ -117,7 +154,7 @@ app.get('/api/projects', async (req, res) => {
 });
 
 app.put('/api/projects', async (req, res) => {
-  const user = getBearerUser(req);
+  const user = await getSessionUser(req);
   if (!user) {
     res.status(401).json({ ok: false, error: 'Authentication required.' });
     return;
@@ -137,7 +174,7 @@ app.put('/api/projects', async (req, res) => {
 });
 
 app.delete('/api/projects/:id', async (req, res) => {
-  const user = getBearerUser(req);
+  const user = await getSessionUser(req);
   if (!user) {
     res.status(401).json({ ok: false, error: 'Authentication required.' });
     return;

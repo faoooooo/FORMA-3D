@@ -5,12 +5,19 @@ import type { RoomItem } from '../../../shared/types';
 import { ProceduralModel3D, buildClientFallbackBlueprint } from './ProceduralModel3D';
 import { GlbModel3D } from './GlbModel3D';
 import { applyTextureAdjustmentsToObject } from '../../lib/textureAdjust';
-import { detectItemInteraction } from '../../lib/interactions';
+import {
+  detectItemInteraction,
+  isSeatItem,
+  measureSeatHeightFromObject3D,
+} from '../../lib/interactions';
+import { getPartColor } from '../../lib/itemParts';
 
 interface ArchitecturalItem3DProps {
   item: RoomItem;
   selected: boolean;
   targeted?: boolean;
+  ghost?: boolean;
+  onSeatHeightDetected?: (seatHeightM: number) => void;
 }
 
 // Shared cached 2026 Fire TV OS homescreen texture
@@ -37,227 +44,599 @@ function useFireTvTexture(): THREE.Texture | null {
   return tex;
 }
 
+// Hoisted top-level Door Subcomponents (prevents Three.js remounting/flicker when editing part colors!)
+const DoorCasingAndJamb: React.FC<{
+  w: number;
+  h: number;
+  jambT: number;
+  casingW: number;
+  casingDepth: number;
+  wallSpan: number;
+  trimColor: string;
+  hardwareColor: string;
+}> = ({ w, h, jambT, casingW, casingDepth, wallSpan, trimColor, hardwareColor }) => (
+  <group>
+    {/* Inner jamb head & side jambs lining the wall cutout cleanly */}
+    <mesh position={[0, h - jambT / 2, 0]} castShadow receiveShadow>
+      <boxGeometry args={[w, jambT, wallSpan + 0.014]} />
+      <meshStandardMaterial color={trimColor} roughness={0.48} metalness={0.04} />
+    </mesh>
+    {[-1, 1].map((s) => (
+      <mesh key={`jamb-${s}`} position={[s * (w / 2 - jambT / 2), h / 2, 0]} castShadow receiveShadow>
+        <boxGeometry args={[jambT, h, wallSpan + 0.014]} />
+        <meshStandardMaterial color={trimColor} roughness={0.48} metalness={0.04} />
+      </mesh>
+    ))}
+    {/* Stepped mitered casing trim on BOTH interior (+Z) and exterior (-Z) faces */}
+    {[-1, 1].map((face) => {
+      const zFace = face * (wallSpan / 2 + casingDepth / 2 + 0.004);
+      const zBead = face * (wallSpan / 2 + casingDepth + 0.008);
+      return (
+        <group key={`casing-${face}`}>
+          <RoundedBox
+            args={[w + casingW * 2, casingW, casingDepth]}
+            radius={0.005}
+            smoothness={2}
+            position={[0, h + casingW / 2 - jambT * 0.65, zFace]}
+            castShadow
+            receiveShadow
+          >
+            <meshStandardMaterial color={trimColor} roughness={0.44} metalness={0.04} />
+          </RoundedBox>
+          <mesh position={[0, h + casingW - jambT * 0.55, zBead]} castShadow>
+            <boxGeometry args={[w + casingW * 2 + 0.03, 0.018, 0.014]} />
+            <meshStandardMaterial color={trimColor} roughness={0.4} />
+          </mesh>
+          {[-1, 1].map((s) => (
+            <RoundedBox
+              key={`side-${s}`}
+              args={[casingW, h + casingW * 0.15, casingDepth]}
+              radius={0.005}
+              smoothness={2}
+              position={[s * (w / 2 + casingW / 2 - jambT * 0.65), h / 2, zFace]}
+              castShadow
+              receiveShadow
+            >
+              <meshStandardMaterial color={trimColor} roughness={0.44} metalness={0.04} />
+            </RoundedBox>
+          ))}
+        </group>
+      );
+    })}
+    <mesh position={[0, 0.006, 0]} receiveShadow>
+      <boxGeometry args={[w - jambT * 1.4, 0.012, wallSpan + 0.02]} />
+      <meshStandardMaterial color={hardwareColor} roughness={0.35} metalness={0.55} />
+    </mesh>
+  </group>
+);
+
+const DoorLeverSet: React.FC<{
+  x: number;
+  y: number;
+  leafT: number;
+  hardwareColor: string;
+  flipX?: number;
+}> = ({ x, y, leafT, hardwareColor, flipX = 1 }) => (
+  <group position={[x, y, 0]}>
+    {[-1, 1].map((side) => (
+      <group key={`hdl-${side}`} position={[0, 0, side * (leafT / 2)]}>
+        <mesh rotation={[Math.PI / 2, 0, 0]} position={[0, 0, side * 0.006]} castShadow>
+          <cylinderGeometry args={[0.028, 0.03, 0.012, 20]} />
+          <meshStandardMaterial color={hardwareColor} roughness={0.22} metalness={0.88} />
+        </mesh>
+        <mesh rotation={[Math.PI / 2, 0, 0]} position={[0, 0, side * 0.028]} castShadow>
+          <cylinderGeometry args={[0.009, 0.009, 0.042, 14]} />
+          <meshStandardMaterial color={hardwareColor} roughness={0.2} metalness={0.9} />
+        </mesh>
+        <RoundedBox
+          args={[0.115, 0.018, 0.014]}
+          radius={0.005}
+          smoothness={2}
+          position={[-flipX * 0.046, 0, side * 0.048]}
+          castShadow
+        >
+          <meshStandardMaterial color={hardwareColor} roughness={0.2} metalness={0.9} />
+        </RoundedBox>
+        <mesh rotation={[Math.PI / 2, 0, 0]} position={[0, 0.105, side * 0.008]} castShadow>
+          <cylinderGeometry args={[0.02, 0.022, 0.016, 18]} />
+          <meshStandardMaterial color={hardwareColor} roughness={0.24} metalness={0.86} />
+        </mesh>
+      </group>
+    ))}
+  </group>
+);
+
+// =========================================================================
+// HIGH-DETAIL ARCHITECTURAL DOORS (with per-part trim, leaf panel, hardware & glass!)
+// =========================================================================
 const DoorMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   const { width: w, height: h, depth: d } = item.dimensions;
-  const frameT = 0.055;
-  const frameColor = item.secondaryColor || '#262930';
-  const leafColor = item.color || '#ded6cb';
+  const jambT = 0.042;
+  const casingW = 0.082;
+  const casingDepth = 0.022;
+  const wallSpan = Math.max(0.15, d);
 
+  const panelColor = getPartColor(item, 'panel', item.color || '#ded6cb');
+  const trimColor = getPartColor(
+    item,
+    'trim',
+    item.subtype === 'sliding_door' ? item.secondaryColor || '#23262e' : item.secondaryColor || '#f2efe9'
+  );
+  const hardwareColor = getPartColor(item, 'hardware', '#c9a55b');
+  const glassColor = getPartColor(item, 'glass', '#d8eeff');
   const isOpen = Boolean(item.interactiveState?.isOpen);
 
+  // 1. SLIDING PATIO GLASS DOOR (Architectural aluminum framing + clear glass + recessed pull bar)
   if (item.subtype === 'sliding_door') {
-    const paneW = (w - frameT * 2) / 2;
-    const paneH = h - frameT * 2;
+    const paneW = (w - jambT * 2) / 2;
+    const paneH = h - jambT * 1.5;
+    const stileW = 0.068;
+    const railH = 0.078;
     const slideOffset = isOpen ? paneW * 0.72 : 0;
+
     return (
       <group>
-        {/* Outer frame */}
-        <mesh position={[0, h - frameT / 2, 0]} castShadow>
-          <boxGeometry args={[w, frameT, d + 0.03]} />
-          <meshStandardMaterial color={frameColor} roughness={0.4} metalness={0.5} />
+        {/* Sleek aluminum perimeter frame & dual track */}
+        <mesh position={[0, h - jambT / 2, 0]} castShadow>
+          <boxGeometry args={[w + 0.04, jambT * 1.2, wallSpan + 0.03]} />
+          <meshStandardMaterial color={trimColor} roughness={0.34} metalness={0.58} />
         </mesh>
-        <mesh position={[0, frameT / 2, 0]}>
-          <boxGeometry args={[w, frameT, d + 0.03]} />
-          <meshStandardMaterial color={frameColor} roughness={0.4} metalness={0.5} />
+        <mesh position={[0, 0.018, 0]} receiveShadow>
+          <boxGeometry args={[w + 0.04, 0.036, wallSpan + 0.04]} />
+          <meshStandardMaterial color={trimColor} roughness={0.38} metalness={0.62} />
         </mesh>
         {[-1, 1].map((s) => (
-          <mesh key={s} position={[s * (w / 2 - frameT / 2), h / 2, 0]} castShadow>
-            <boxGeometry args={[frameT, h, d + 0.03]} />
-            <meshStandardMaterial color={frameColor} roughness={0.4} metalness={0.5} />
+          <mesh key={`sf-${s}`} position={[s * (w / 2 - jambT / 2), h / 2, 0]} castShadow>
+            <boxGeometry args={[jambT * 1.15, h, wallSpan + 0.03]} />
+            <meshStandardMaterial color={trimColor} roughness={0.34} metalness={0.58} />
           </mesh>
         ))}
-        {/* Two sliding glass panels */}
+
+        {/* Dual Sliding Glass Panels with true perimeter stiles & clear view outside */}
         {[-1, 1].map((s, idx) => (
           <group
-            key={s}
+            key={`sp-${s}`}
             position={[
-              s * (paneW / 2 - 0.01) + (idx === 1 ? -slideOffset : 0),
-              h / 2,
-              idx === 0 ? 0.015 : -0.015,
+              s * (paneW / 2 - 0.012) + (idx === 1 ? -slideOffset : 0),
+              0.03 + paneH / 2,
+              idx === 0 ? -0.022 : 0.022,
             ]}
           >
+            {/* Top & bottom rails */}
+            <mesh position={[0, paneH / 2 - railH / 2, 0]} castShadow>
+              <boxGeometry args={[paneW + 0.02, railH, 0.036]} />
+              <meshStandardMaterial color={panelColor} roughness={0.35} metalness={0.55} />
+            </mesh>
+            <mesh position={[0, -paneH / 2 + railH / 2, 0]} castShadow>
+              <boxGeometry args={[paneW + 0.02, railH, 0.036]} />
+              <meshStandardMaterial color={panelColor} roughness={0.35} metalness={0.55} />
+            </mesh>
+            {/* Left & right vertical stiles */}
+            {[-1, 1].map((st) => (
+              <mesh key={`st-${st}`} position={[st * (paneW / 2 - stileW / 2 + 0.01), 0, 0]} castShadow>
+                <boxGeometry args={[stileW, paneH - railH * 2, 0.036]} />
+                <meshStandardMaterial color={panelColor} roughness={0.35} metalness={0.55} />
+              </mesh>
+            ))}
+            {/* Crystal-clear architectural glazing */}
             <mesh>
-              <boxGeometry args={[paneW + 0.02, paneH, 0.018]} />
+              <boxGeometry args={[paneW - stileW * 1.6, paneH - railH * 1.8, 0.01]} />
               <meshPhysicalMaterial
-                color="#dbeafe"
-                roughness={0.05}
-                metalness={0.1}
-                transmission={0.68}
+                color={glassColor}
+                roughness={0.04}
+                metalness={0.12}
                 transparent
-                opacity={0.52}
+                opacity={0.22}
+                clearcoat={1}
               />
             </mesh>
-            {/* Vertical stile */}
-            <mesh position={[s * (paneW / 2 - 0.02), 0, 0]}>
-              <boxGeometry args={[0.04, paneH, 0.03]} />
-              <meshStandardMaterial color={frameColor} roughness={0.4} metalness={0.5} />
-            </mesh>
-            {/* Handle bar */}
-            <mesh position={[-s * (paneW / 2 - 0.06), -0.05, 0.025]}>
-              <boxGeometry args={[0.016, 0.24, 0.025]} />
-              <meshStandardMaterial color="#d4af6a" roughness={0.25} metalness={0.85} />
-            </mesh>
+            {/* Sculpted vertical pull handle */}
+            {[-1, 1].map((side) => (
+              <RoundedBox
+                key={`ph-${side}`}
+                args={[0.018, 0.28, 0.026]}
+                radius={0.005}
+                position={[-s * (paneW / 2 - stileW * 0.55), -0.06, side * 0.032]}
+                castShadow
+              >
+                <meshStandardMaterial color={hardwareColor} roughness={0.22} metalness={0.88} />
+              </RoundedBox>
+            ))}
           </group>
         ))}
       </group>
     );
   }
 
+  // 2. FRENCH DOUBLE DOOR (Multi-lite muntin grid + raised lower kick panel + dual brass levers!)
   if (item.subtype === 'double_door') {
-    const leafW = (w - frameT * 2 - 0.01) / 2;
-    const leafH = h - frameT;
+    const leafW = (w - jambT * 2 - 0.012) / 2;
+    const leafH = h - jambT - 0.012;
+    const leafT = 0.048;
+    const stileW = 0.088;
+    const bottomRailH = 0.34;
+    const topRailH = 0.11;
+    const glassW = Math.max(0.18, leafW - stileW * 2);
+    const glassH = Math.max(0.4, leafH - bottomRailH - topRailH);
+    const glassCenterY = bottomRailH + glassH / 2;
+
     return (
       <group>
-        {/* Perimeter casing */}
-        <mesh position={[0, h - frameT / 2, 0]} castShadow>
-          <boxGeometry args={[w + 0.06, frameT, d + 0.04]} />
-          <meshStandardMaterial color={frameColor} roughness={0.5} />
-        </mesh>
+        <DoorCasingAndJamb
+          w={w}
+          h={h}
+          jambT={jambT}
+          casingW={casingW}
+          casingDepth={casingDepth}
+          wallSpan={wallSpan}
+          trimColor={trimColor}
+          hardwareColor={hardwareColor}
+        />
         {[-1, 1].map((s) => (
-          <mesh key={s} position={[s * (w / 2 - frameT / 2), h / 2, 0]} castShadow>
-            <boxGeometry args={[frameT, h, d + 0.04]} />
-            <meshStandardMaterial color={frameColor} roughness={0.5} />
-          </mesh>
-        ))}
-        {/* Left & Right French leaves */}
-        {[-1, 1].map((s) => (
-          <group key={s} position={[s * (leafW / 2 + 0.004), leafH / 2, 0]}>
-            <mesh castShadow receiveShadow>
-              <boxGeometry args={[leafW, leafH, 0.048]} />
-              <meshStandardMaterial color={leafColor} roughness={0.65} />
-            </mesh>
-            {/* Glass insert */}
-            <mesh position={[0, 0.14, 0]}>
-              <boxGeometry args={[leafW * 0.68, leafH * 0.62, 0.054]} />
-              <meshPhysicalMaterial
-                color="#e0f2fe"
-                roughness={0.08}
-                transmission={0.55}
-                transparent
-                opacity={0.55}
+          <group
+            key={`fr-${s}`}
+            position={[s * (w / 2 - jambT), 0.012, 0]}
+            rotation={[0, isOpen ? -s * 1.25 : 0, 0]}
+          >
+            <group position={[-s * (leafW / 2), 0, 0]}>
+              {/* Left & Right vertical stiles */}
+              {[-1, 1].map((st) => (
+                <mesh
+                  key={`fst-${st}`}
+                  position={[st * (leafW / 2 - stileW / 2), leafH / 2, 0]}
+                  castShadow
+                  receiveShadow
+                >
+                  <boxGeometry args={[stileW, leafH, leafT]} />
+                  <meshStandardMaterial color={panelColor} roughness={0.56} />
+                </mesh>
+              ))}
+              {/* Top rail */}
+              <mesh position={[0, leafH - topRailH / 2, 0]} castShadow receiveShadow>
+                <boxGeometry args={[glassW + 0.004, topRailH, leafT]} />
+                <meshStandardMaterial color={panelColor} roughness={0.56} />
+              </mesh>
+              {/* Solid lower kick rail with raised recessed panel */}
+              <mesh position={[0, bottomRailH / 2, 0]} castShadow receiveShadow>
+                <boxGeometry args={[glassW + 0.004, bottomRailH, leafT]} />
+                <meshStandardMaterial color={panelColor} roughness={0.56} />
+              </mesh>
+              {[-1, 1].map((face) => (
+                <RoundedBox
+                  key={`kp-${face}`}
+                  args={[glassW * 0.78, bottomRailH * 0.54, 0.012]}
+                  radius={0.004}
+                  position={[0, bottomRailH / 2, face * (leafT / 2 + 0.003)]}
+                >
+                  <meshStandardMaterial color={panelColor} roughness={0.5} />
+                </RoundedBox>
+              ))}
+              {/* True divided-light French muntin grid (2x4) */}
+              <mesh position={[0, glassCenterY, 0]} castShadow>
+                <boxGeometry args={[0.022, glassH, 0.026]} />
+                <meshStandardMaterial color={panelColor} roughness={0.52} />
+              </mesh>
+              {[-0.25, 0, 0.25].map((f, i) => (
+                <mesh key={`hm-${i}`} position={[0, glassCenterY + glassH * f, 0]} castShadow>
+                  <boxGeometry args={[glassW, 0.022, 0.026]} />
+                  <meshStandardMaterial color={panelColor} roughness={0.52} />
+                </mesh>
+              ))}
+              {/* Clear see-through French glass */}
+              <mesh position={[0, glassCenterY, 0]}>
+                <boxGeometry args={[glassW, glassH, 0.01]} />
+                <meshPhysicalMaterial
+                  color={glassColor}
+                  roughness={0.05}
+                  metalness={0.1}
+                  transparent
+                  opacity={0.22}
+                  clearcoat={1}
+                />
+              </mesh>
+              {/* Hinges & Lever handle */}
+              {[0.28, leafH * 0.5, leafH - 0.26].map((hy, hi) => (
+                <mesh key={`hg-${hi}`} position={[s * (leafW / 2 - 0.002), hy, leafT / 2 + 0.004]}>
+                  <cylinderGeometry args={[0.007, 0.007, 0.085, 10]} />
+                  <meshStandardMaterial color={hardwareColor} roughness={0.24} metalness={0.86} />
+                </mesh>
+              ))}
+              <DoorLeverSet
+                x={-s * (leafW / 2 - 0.058)}
+                y={0.96}
+                leafT={leafT}
+                hardwareColor={hardwareColor}
+                flipX={-s}
               />
-            </mesh>
-            {/* Handles */}
-            <mesh position={[-s * (leafW / 2 - 0.06), -0.04, 0.045]}>
-              <boxGeometry args={[0.02, 0.12, 0.035]} />
-              <meshStandardMaterial color="#c9a562" roughness={0.25} metalness={0.85} />
-            </mesh>
-            <mesh position={[-s * (leafW / 2 - 0.06), -0.04, -0.045]}>
-              <boxGeometry args={[0.02, 0.12, 0.035]} />
-              <meshStandardMaterial color="#c9a562" roughness={0.25} metalness={0.85} />
-            </mesh>
+            </group>
           </group>
         ))}
       </group>
     );
   }
 
-  // Standard architectural interior door
-  const leafW = w - frameT * 2;
-  const leafH = h - frameT;
+  // 3. STANDARD SHAKER 3-PANEL ARCHITECTURAL INTERIOR DOOR
+  const leafW = w - jambT * 2 - 0.008;
+  const leafH = h - jambT - 0.01;
+  const leafT = 0.048;
+  const stileW = 0.105;
+  const innerW = Math.max(0.24, leafW - stileW * 2);
+
   return (
     <group>
-      {/* Door jamb & trim */}
-      <mesh position={[0, h - frameT / 2, 0]} castShadow>
-        <boxGeometry args={[w + 0.06, frameT, d + 0.04]} />
-        <meshStandardMaterial color={frameColor} roughness={0.55} />
-      </mesh>
-      {[-1, 1].map((s) => (
-        <mesh key={s} position={[s * (w / 2 - frameT / 2), h / 2, 0]} castShadow>
-          <boxGeometry args={[frameT, h, d + 0.04]} />
-          <meshStandardMaterial color={frameColor} roughness={0.55} />
-        </mesh>
-      ))}
-      {/* Door slab (swings open on hinge when toggled!) */}
-      <group
-        position={[-leafW / 2, 0, 0]}
-        rotation={[0, isOpen ? 1.32 : 0, 0]}
-      >
+      <DoorCasingAndJamb
+        w={w}
+        h={h}
+        jambT={jambT}
+        casingW={casingW}
+        casingDepth={casingDepth}
+        wallSpan={wallSpan}
+        trimColor={trimColor}
+        hardwareColor={hardwareColor}
+      />
+      {/* Door slab hinged cleanly on left jamb so it swings open smoothly! */}
+      <group position={[-w / 2 + jambT + 0.004, 0.01, 0]} rotation={[0, isOpen ? 1.32 : 0, 0]}>
         <group position={[leafW / 2, 0, 0]}>
+          {/* Core inner recessed backing panel */}
           <mesh position={[0, leafH / 2, 0]} castShadow receiveShadow>
-            <boxGeometry args={[leafW, leafH, 0.048]} />
-            <meshStandardMaterial color={leafColor} roughness={0.62} />
+            <boxGeometry args={[leafW - 0.004, leafH, leafT * 0.56]} />
+            <meshStandardMaterial color={panelColor} roughness={0.62} />
           </mesh>
-          {/* Recessed panel reliefs (front & back) */}
-          {[-1, 1].map((side) => (
-            <group key={side}>
-              <mesh position={[0, leafH * 0.68, side * 0.028]}>
-                <boxGeometry args={[leafW * 0.72, leafH * 0.36, 0.01]} />
-                <meshStandardMaterial color={leafColor} roughness={0.52} />
-              </mesh>
-              <mesh position={[0, leafH * 0.26, side * 0.028]}>
-                <boxGeometry args={[leafW * 0.72, leafH * 0.3, 0.01]} />
-                <meshStandardMaterial color={leafColor} roughness={0.52} />
-              </mesh>
-              {/* Lever Handle */}
-              <mesh position={[leafW / 2 - 0.08, 0.96, side * 0.05]}>
-                <boxGeometry args={[0.11, 0.02, 0.02]} />
-                <meshStandardMaterial color="#c9a562" roughness={0.22} metalness={0.88} />
-              </mesh>
-            </group>
+          {/* Full-thickness outer stiles (left & right) */}
+          {[-1, 1].map((s) => (
+            <mesh
+              key={`ds-${s}`}
+              position={[s * (leafW / 2 - stileW / 2), leafH / 2, 0]}
+              castShadow
+              receiveShadow
+            >
+              <boxGeometry args={[stileW, leafH, leafT]} />
+              <meshStandardMaterial color={panelColor} roughness={0.56} />
+            </mesh>
           ))}
+          {/* Horizontal Shaker rails (bottom kick rail, lock rail, upper rail, top rail) */}
+          {[
+            { y: 0.12, h: 0.24 },
+            { y: leafH * 0.42, h: 0.14 },
+            { y: leafH * 0.72, h: 0.1 },
+            { y: leafH - 0.07, h: 0.14 },
+          ].map((rail, ri) => (
+            <mesh key={`dr-${ri}`} position={[0, rail.y, 0]} castShadow receiveShadow>
+              <boxGeometry args={[innerW + 0.006, rail.h, leafT]} />
+              <meshStandardMaterial color={panelColor} roughness={0.56} />
+            </mesh>
+          ))}
+          {/* Subtle beveled raised panel inserts inside the 3 shaker bays */}
+          {[
+            { y: (0.24 + (leafH * 0.42 - 0.07)) / 2, h: leafH * 0.42 - 0.35 },
+            { y: (leafH * 0.42 + 0.07 + (leafH * 0.72 - 0.05)) / 2, h: leafH * 0.3 - 0.16 },
+            { y: (leafH * 0.72 + 0.05 + (leafH - 0.14)) / 2, h: leafH * 0.28 - 0.23 },
+          ].map((bay, bi) =>
+            bay.h > 0.06 ? (
+              <RoundedBox
+                key={`bay-${bi}`}
+                args={[innerW - 0.04, bay.h, leafT * 0.76]}
+                radius={0.004}
+                smoothness={2}
+                position={[0, bay.y, 0]}
+                castShadow
+                receiveShadow
+              >
+                <meshStandardMaterial color={panelColor} roughness={0.54} />
+              </RoundedBox>
+            ) : null
+          )}
+          {/* 3 Metallic Architectural Butt Hinges on left edge */}
+          {[0.26, leafH * 0.5, leafH - 0.26].map((hy, hi) => (
+            <mesh key={`hinge-${hi}`} position={[-leafW / 2 + 0.002, hy, leafT / 2 + 0.004]} castShadow>
+              <cylinderGeometry args={[0.007, 0.007, 0.088, 12]} />
+              <meshStandardMaterial color={hardwareColor} roughness={0.22} metalness={0.88} />
+            </mesh>
+          ))}
+          {/* Detailed Lever Handle & Deadbolt */}
+          <DoorLeverSet
+            x={leafW / 2 - 0.062}
+            y={0.96}
+            leafT={leafT}
+            hardwareColor={hardwareColor}
+            flipX={1}
+          />
         </group>
       </group>
     </group>
   );
 };
 
+// =========================================================================
+// HIGH-DETAIL ARCHITECTURAL WINDOWS (real see-through cutout, stepped casing, sill, apron, sash & hardware!)
+// =========================================================================
 const WindowMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   const { width: w, height: h, depth: d } = item.dimensions;
-  const frameT = 0.05;
-  const frameColor = item.color || '#252830';
-  const showMullions = item.subtype === 'casement_window' || item.subtype === 'floor_window';
+  const wallSpan = Math.max(0.15, d);
+  const jambT = 0.038;
+  const casingW = 0.076;
+  const casingD = 0.022;
+  const sashT = 0.034;
+
+  const frameColor = getPartColor(item, 'frame', item.color || '#22262e');
+  const trimColor = getPartColor(item, 'trim', item.secondaryColor || '#f2efe9');
+  const sillColor = getPartColor(item, 'sill', '#ede9e1');
+  const hardwareColor = getPartColor(item, 'hardware', '#c9a55b');
+  const glassColor = getPartColor(item, 'glass', '#d6ecff');
+
+  const innerW = Math.max(0.2, w - jambT * 2);
+  const innerH = Math.max(0.2, h - jambT * 2);
+  const isCasement = item.subtype === 'casement_window';
+  const isFloor = item.subtype === 'floor_window';
+  const isClerestory = item.subtype === 'clerestory_window';
 
   return (
     <group>
-      {/* Outer Frame */}
-      <mesh position={[0, h - frameT / 2, 0]} castShadow>
-        <boxGeometry args={[w, frameT, d + 0.04]} />
-        <meshStandardMaterial color={frameColor} roughness={0.38} metalness={0.45} />
+      {/* Deep Window Jamb Box lining the real wall cutout */}
+      <mesh position={[0, h - jambT / 2, 0]} castShadow receiveShadow>
+        <boxGeometry args={[w, jambT, wallSpan + 0.012]} />
+        <meshStandardMaterial color={trimColor} roughness={0.48} />
       </mesh>
-      <mesh position={[0, frameT / 2, 0]} castShadow>
-        <boxGeometry args={[w, frameT, d + 0.04]} />
-        <meshStandardMaterial color={frameColor} roughness={0.38} metalness={0.45} />
+      <mesh position={[0, jambT / 2, 0]} castShadow receiveShadow>
+        <boxGeometry args={[w, jambT, wallSpan + 0.012]} />
+        <meshStandardMaterial color={trimColor} roughness={0.48} />
       </mesh>
       {[-1, 1].map((s) => (
-        <mesh key={s} position={[s * (w / 2 - frameT / 2), h / 2, 0]} castShadow>
-          <boxGeometry args={[frameT, h, d + 0.04]} />
-          <meshStandardMaterial color={frameColor} roughness={0.38} metalness={0.45} />
+        <mesh key={`wj-${s}`} position={[s * (w / 2 - jambT / 2), h / 2, 0]} castShadow receiveShadow>
+          <boxGeometry args={[jambT, h, wallSpan + 0.012]} />
+          <meshStandardMaterial color={trimColor} roughness={0.48} />
         </mesh>
       ))}
-      {/* Interior Window Sill */}
-      <mesh position={[0, 0.015, d / 2 + 0.035]} receiveShadow>
-        <boxGeometry args={[w + 0.08, 0.035, 0.08]} />
-        <meshStandardMaterial color="#ede9e1" roughness={0.45} />
-      </mesh>
-      {/* Sunlit Glass Pane */}
-      <mesh position={[0, h / 2, 0]}>
-        <boxGeometry args={[w - frameT * 1.8, h - frameT * 1.8, 0.022]} />
-        <meshPhysicalMaterial
-          color="#cfe8ff"
-          emissive="#a8d5ff"
-          emissiveIntensity={0.45}
-          roughness={0.05}
-          metalness={0.12}
-          transparent
-          opacity={0.62}
-        />
-      </mesh>
-      {/* Mullions */}
-      {showMullions && (
-        <>
-          <mesh position={[0, h / 2, 0]}>
-            <boxGeometry args={[0.028, h - frameT * 2, 0.045]} />
-            <meshStandardMaterial color={frameColor} roughness={0.4} metalness={0.45} />
-          </mesh>
-          {item.subtype === 'floor_window' && (
-            <mesh position={[0, h * 0.55, 0]}>
-              <boxGeometry args={[w - frameT * 2, 0.028, 0.045]} />
-              <meshStandardMaterial color={frameColor} roughness={0.4} metalness={0.45} />
-            </mesh>
-          )}
-        </>
+
+      {/* Interior & Exterior Mitered Casing Trim */}
+      {[-1, 1].map((face) => {
+        const zFace = face * (wallSpan / 2 + casingD / 2 + 0.004);
+        return (
+          <group key={`wc-${face}`}>
+            {/* Top header trim */}
+            <RoundedBox
+              args={[w + casingW * 2, casingW, casingD]}
+              radius={0.004}
+              position={[0, h + casingW / 2 - jambT * 0.55, zFace]}
+              castShadow
+              receiveShadow
+            >
+              <meshStandardMaterial color={trimColor} roughness={0.44} />
+            </RoundedBox>
+            {/* Left & Right side trim */}
+            {[-1, 1].map((s) => (
+              <RoundedBox
+                key={`wcs-${s}`}
+                args={[casingW, h + casingW * 0.1, casingD]}
+                radius={0.004}
+                position={[s * (w / 2 + casingW / 2 - jambT * 0.55), h / 2, zFace]}
+                castShadow
+                receiveShadow
+              >
+                <meshStandardMaterial color={trimColor} roughness={0.44} />
+              </RoundedBox>
+            ))}
+            {/* Bottom exterior trim (interior gets sculpted sill & apron below!) */}
+            {face === -1 && (
+              <RoundedBox
+                args={[w + casingW * 2, casingW * 0.72, casingD]}
+                radius={0.004}
+                position={[0, -casingW * 0.2, zFace]}
+                castShadow
+              >
+                <meshStandardMaterial color={trimColor} roughness={0.44} />
+              </RoundedBox>
+            )}
+          </group>
+        );
+      })}
+
+      {/* Sculpted Protruding Interior Window Sill (Stool) + Decorative Under-Sill Apron */}
+      {!isFloor && (
+        <group>
+          <RoundedBox
+            args={[w + casingW * 2 + 0.05, 0.036, wallSpan * 0.65 + 0.075]}
+            radius={0.006}
+            smoothness={2}
+            position={[0, 0.014, wallSpan * 0.25 + 0.024]}
+            castShadow
+            receiveShadow
+          >
+            <meshStandardMaterial color={sillColor} roughness={0.4} />
+          </RoundedBox>
+          <RoundedBox
+            args={[w + casingW * 1.4, 0.058, 0.02]}
+            radius={0.004}
+            position={[0, -0.032, wallSpan / 2 + 0.014]}
+            castShadow
+            receiveShadow
+          >
+            <meshStandardMaterial color={sillColor} roughness={0.44} />
+          </RoundedBox>
+        </group>
       )}
+
+      {/* Inner Architectural Window Sash Frame (recessed slightly inside jamb for real depth!) */}
+      <group position={[0, h / 2, -0.012]}>
+        {/* Top & bottom sash rails */}
+        <mesh position={[0, innerH / 2 - sashT / 2, 0]} castShadow>
+          <boxGeometry args={[innerW, sashT, 0.055]} />
+          <meshStandardMaterial color={frameColor} roughness={0.34} metalness={0.48} />
+        </mesh>
+        <mesh position={[0, -innerH / 2 + sashT / 2, 0]} castShadow>
+          <boxGeometry args={[innerW, sashT, 0.055]} />
+          <meshStandardMaterial color={frameColor} roughness={0.34} metalness={0.48} />
+        </mesh>
+        {/* Left & right sash stiles */}
+        {[-1, 1].map((s) => (
+          <mesh key={`ws-${s}`} position={[s * (innerW / 2 - sashT / 2), 0, 0]} castShadow>
+            <boxGeometry args={[sashT, innerH, 0.055]} />
+            <meshStandardMaterial color={frameColor} roughness={0.34} metalness={0.48} />
+          </mesh>
+        ))}
+
+        {/* Mullions / Transoms based on Window Style */}
+        {(isCasement || isFloor) && (
+          <mesh castShadow>
+            <boxGeometry args={[0.036, innerH - sashT, 0.052]} />
+            <meshStandardMaterial color={frameColor} roughness={0.34} metalness={0.48} />
+          </mesh>
+        )}
+        {isCasement && (
+          <>
+            {/* Horizontal grid muntins */}
+            <mesh position={[0, 0.04, 0]} castShadow>
+              <boxGeometry args={[innerW - sashT, 0.02, 0.03]} />
+              <meshStandardMaterial color={frameColor} roughness={0.36} metalness={0.45} />
+            </mesh>
+            {/* Brass casement sash lock lever */}
+            <RoundedBox
+              args={[0.016, 0.075, 0.028]}
+              radius={0.004}
+              position={[0.026, -innerH * 0.14, 0.036]}
+              castShadow
+            >
+              <meshStandardMaterial color={hardwareColor} roughness={0.22} metalness={0.88} />
+            </RoundedBox>
+          </>
+        )}
+        {isFloor && (
+          <>
+            {/* Architectural 3-pane transom bar & vertical mullions */}
+            <mesh position={[0, innerH * 0.22, 0]} castShadow>
+              <boxGeometry args={[innerW - sashT, 0.034, 0.05]} />
+              <meshStandardMaterial color={frameColor} roughness={0.34} metalness={0.48} />
+            </mesh>
+            <mesh position={[0, -innerH * 0.18, 0]} castShadow>
+              <boxGeometry args={[innerW - sashT, 0.024, 0.038]} />
+              <meshStandardMaterial color={frameColor} roughness={0.34} metalness={0.48} />
+            </mesh>
+          </>
+        )}
+        {isClerestory && (
+          <>
+            {[-innerW * 0.22, innerW * 0.22].map((mx, i) => (
+              <mesh key={`cm-${i}`} position={[mx, 0, 0]} castShadow>
+                <boxGeometry args={[0.028, innerH - sashT, 0.045]} />
+                <meshStandardMaterial color={frameColor} roughness={0.34} metalness={0.48} />
+              </mesh>
+            ))}
+          </>
+        )}
+
+        {/* Crystal-Clear Architectural Glass Pane (see straight outside through the wall cutout!) */}
+        <mesh>
+          <boxGeometry args={[innerW - sashT * 1.4, innerH - sashT * 1.4, 0.008]} />
+          <meshPhysicalMaterial
+            color={glassColor}
+            roughness={0.04}
+            metalness={0.1}
+            transparent
+            opacity={0.2}
+            clearcoat={1}
+          />
+        </mesh>
+      </group>
     </group>
   );
 };
@@ -270,6 +649,8 @@ const TvMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   const isOn = Boolean(item.interactiveState?.isOn);
   const fireTvTex = useFireTvTexture();
   const bezelDepth = Math.min(0.045, d);
+  const bezelColor = getPartColor(item, 'bezel', item.color || '#14161b');
+  const standColor = getPartColor(item, 'stand', item.secondaryColor || '#23262e');
 
   return (
     <group>
@@ -281,7 +662,7 @@ const TvMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
         position={[0, standH + screenH / 2, 0]}
         castShadow
       >
-        <meshStandardMaterial color={item.color || '#14161b'} roughness={0.32} metalness={0.65} />
+        <meshStandardMaterial color={bezelColor} roughness={0.32} metalness={0.65} />
       </RoundedBox>
       {/* Glossy OLED Screen — glows with 2026 Fire TV OS Homescreen when ON */}
       <mesh position={[0, standH + screenH / 2, bezelDepth / 2 + 0.002]}>
@@ -335,11 +716,11 @@ const TvMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
             <group key={s} position={[s * (w * 0.34), standH / 2, 0]}>
               <mesh castShadow>
                 <boxGeometry args={[0.028, standH, 0.03]} />
-                <meshStandardMaterial color="#23262e" roughness={0.3} metalness={0.8} />
+                <meshStandardMaterial color={standColor} roughness={0.3} metalness={0.8} />
               </mesh>
               <mesh position={[0, -standH / 2 + 0.01, 0.02]} castShadow>
                 <boxGeometry args={[0.032, 0.018, 0.24]} />
-                <meshStandardMaterial color="#23262e" roughness={0.3} metalness={0.8} />
+                <meshStandardMaterial color={standColor} roughness={0.3} metalness={0.8} />
               </mesh>
             </group>
           ))}
@@ -347,7 +728,7 @@ const TvMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
       ) : (
         <mesh position={[0, screenH / 2, -0.026]}>
           <boxGeometry args={[w * 0.42, screenH * 0.36, 0.028]} />
-          <meshStandardMaterial color="#1f2228" roughness={0.5} metalness={0.7} />
+          <meshStandardMaterial color={standColor} roughness={0.5} metalness={0.7} />
         </mesh>
       )}
     </group>
@@ -358,6 +739,8 @@ const EssentialMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   const { width: w, height: h, depth: d } = item.dimensions;
 
   if (item.subtype === 'rug') {
+    const primary = getPartColor(item, 'primary', item.color);
+    const border = getPartColor(item, 'border', item.secondaryColor || item.color);
     return (
       <group>
         <RoundedBox
@@ -366,11 +749,11 @@ const EssentialMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
           position={[0, Math.max(0.014, h) / 2, 0]}
           receiveShadow
         >
-          <meshStandardMaterial color={item.color} roughness={0.96} />
+          <meshStandardMaterial color={primary} roughness={0.96} />
         </RoundedBox>
         <mesh position={[0, Math.max(0.014, h) + 0.001, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
           <planeGeometry args={[w - 0.16, d - 0.16]} />
-          <meshStandardMaterial color={item.secondaryColor || item.color} roughness={0.98} transparent opacity={0.35} />
+          <meshStandardMaterial color={border} roughness={0.98} transparent opacity={0.42} />
         </mesh>
       </group>
     );
@@ -379,32 +762,35 @@ const EssentialMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   if (item.subtype === 'ceiling_light') {
     const r = Math.min(w, d) / 2;
     const isLightOn = item.interactiveState?.isOn ?? true;
+    const housing = getPartColor(item, 'housing', item.color || '#22252c');
+    const diffuser = getPartColor(item, 'diffuser', '#fff6e0');
     return (
       <group>
         <mesh position={[0, -h / 2, 0]}>
           <cylinderGeometry args={[r, r, h, 32]} />
-          <meshStandardMaterial color={item.color || '#22252c'} roughness={0.4} metalness={0.6} />
+          <meshStandardMaterial color={housing} roughness={0.4} metalness={0.6} />
         </mesh>
         <mesh position={[0, -h - 0.004, 0]}>
           <cylinderGeometry args={[r * 0.88, r * 0.88, 0.012, 32]} />
           <meshStandardMaterial
-            color={isLightOn ? '#fff8e8' : '#d6d3ce'}
-            emissive={isLightOn ? '#ffefc7' : '#000000'}
+            color={isLightOn ? diffuser : '#d6d3ce'}
+            emissive={isLightOn ? diffuser : '#000000'}
             emissiveIntensity={isLightOn ? 1.6 : 0}
           />
         </mesh>
         {isLightOn && (
-          <pointLight position={[0, -h - 0.15, 0]} intensity={1.15} distance={7.5} color="#fff4dc" />
+          <pointLight position={[0, -h - 0.15, 0]} intensity={1.15} distance={7.5} color={diffuser} />
         )}
       </group>
     );
   }
 
   if (item.subtype === 'mirror') {
+    const frame = getPartColor(item, 'frame', item.color || '#b89456');
     return (
       <group>
         <RoundedBox args={[w, h, 0.036]} radius={0.01} position={[0, h / 2, 0]} castShadow>
-          <meshStandardMaterial color={item.color || '#b89456'} roughness={0.28} metalness={0.82} />
+          <meshStandardMaterial color={frame} roughness={0.28} metalness={0.82} />
         </RoundedBox>
         <mesh position={[0, h / 2, 0.02]}>
           <planeGeometry args={[w - 0.06, h - 0.06]} />
@@ -415,20 +801,22 @@ const EssentialMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   }
 
   if (item.subtype === 'wall_art') {
+    const frame = getPartColor(item, 'frame', item.secondaryColor || '#302925');
+    const accent = getPartColor(item, 'accent', item.color || '#a45d41');
+    const mat = getPartColor(item, 'mat', '#f5f0e8');
     return (
       <group>
         <mesh position={[0, h / 2, 0]} castShadow>
           <boxGeometry args={[w, h, 0.032]} />
-          <meshStandardMaterial color={item.secondaryColor || '#302925'} roughness={0.48} />
+          <meshStandardMaterial color={frame} roughness={0.48} />
         </mesh>
         <mesh position={[0, h / 2, 0.017]}>
           <planeGeometry args={[w - 0.06, h - 0.06]} />
-          <meshStandardMaterial color="#f5f0e8" roughness={0.88} />
+          <meshStandardMaterial color={mat} roughness={0.88} />
         </mesh>
-        {/* Minimalist gallery color block */}
         <mesh position={[0, h / 2, 0.019]}>
           <planeGeometry args={[w * 0.58, h * 0.62]} />
-          <meshStandardMaterial color={item.color || '#a45d41'} roughness={0.85} />
+          <meshStandardMaterial color={accent} roughness={0.85} />
         </mesh>
       </group>
     );
@@ -454,14 +842,17 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
   item,
   selected,
   targeted = false,
+  ghost = false,
+  onSeatHeightDetected,
 }) => {
   const procGroupRef = useRef<THREE.Group>(null);
   const fireTvTex = useFireTvTexture();
   const interaction = useMemo(() => detectItemInteraction(item), [item]);
+  const isSeat = useMemo(() => isSeatItem(item), [item]);
   const isProductTvOn =
-    item.kind === 'product' && interaction?.kind === 'tv' && Boolean(item.interactiveState?.isOn);
+    !ghost && item.kind === 'product' && interaction?.kind === 'tv' && Boolean(item.interactiveState?.isOn);
   const isProductLightOn =
-    item.kind === 'product' && interaction?.kind === 'light' && Boolean(item.interactiveState?.isOn);
+    !ghost && item.kind === 'product' && interaction?.kind === 'light' && Boolean(item.interactiveState?.isOn);
 
   const fallbackBlueprint = useMemo(() => {
     if (item.kind !== 'product' || item.blueprint) return null;
@@ -476,6 +867,10 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
   useEffect(() => {
     if (!procGroupRef.current) return;
     applyTextureAdjustmentsToObject(procGroupRef.current, item.textureAdjustments);
+    if (!ghost && isSeat && onSeatHeightDetected && item.seatHeight === undefined) {
+      const detected = measureSeatHeightFromObject3D(procGroupRef.current, item.dimensions);
+      if (detected !== null) onSeatHeightDetected(detected);
+    }
   }, [
     item.textureAdjustments?.brightness,
     item.textureAdjustments?.contrast,
@@ -489,6 +884,9 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
     item.secondaryColor,
     item.blueprint,
     fallbackBlueprint,
+    ghost,
+    isSeat,
+    item.seatHeight,
   ]);
 
   const { width: w, height: h, depth: d } = item.dimensions;
@@ -505,6 +903,8 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
           url={item.modelUrl}
           targetDimensions={item.dimensions}
           textureAdjustments={item.textureAdjustments}
+          measureSeat={!ghost && isSeat && item.seatHeight === undefined}
+          onSeatHeightDetected={onSeatHeightDetected}
         />
       ) : (
         item.kind === 'product' &&
@@ -556,16 +956,24 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
         />
       )}
 
+      {/* Ghost Placement Wireframe Outline */}
+      {ghost && (
+        <mesh position={[0, isCeiling ? -h / 2 : h / 2, 0]}>
+          <boxGeometry args={[w + 0.03, h + 0.03, d + 0.03]} />
+          <meshBasicMaterial color="#10b981" wireframe transparent opacity={0.7} />
+        </mesh>
+      )}
+
       {/* Selection Wireframe Highlight */}
-      {selected && (
+      {selected && !ghost && (
         <mesh position={[0, isCeiling ? -h / 2 : h / 2, 0]}>
           <boxGeometry args={[w + 0.04, h + 0.04, d + 0.04]} />
           <meshBasicMaterial color="#6366f1" wireframe transparent opacity={0.85} />
         </mesh>
       )}
 
-      {/* Subtle First-Person / Interaction Target Highlight */}
-      {targeted && !selected && (
+      {/* Subtle First-Person Hover Target Highlight */}
+      {targeted && !selected && !ghost && (
         <mesh position={[0, isCeiling ? -h / 2 : h / 2, 0]}>
           <boxGeometry args={[w + 0.05, h + 0.05, d + 0.05]} />
           <meshBasicMaterial color="#38bdf8" wireframe transparent opacity={0.45} />

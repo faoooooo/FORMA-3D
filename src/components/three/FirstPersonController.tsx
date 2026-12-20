@@ -1,7 +1,8 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
-import type { RoomItem } from '../../../shared/types';
+import type { Point2D, RoomItem } from '../../../shared/types';
+import { computeWallSegments } from '../../../shared/geometry';
 import { computeInteractionPose } from '../../lib/interactions';
 
 export interface ActivePosture {
@@ -14,11 +15,11 @@ interface FirstPersonControllerProps {
   fov: number;
   exposure: number;
   playerHeight: number;
+  roomPoints: Point2D[];
   posture: ActivePosture | null;
   items: RoomItem[];
   onStandUp: () => void;
   onTargetChange: (itemId: string | null) => void;
-  onPointerLockChange: (locked: boolean) => void;
 }
 
 export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
@@ -26,18 +27,21 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
   fov,
   exposure,
   playerHeight,
+  roomPoints,
   posture,
   items,
   onStandUp,
   onTargetChange,
-  onPointerLockChange,
 }) => {
   const { camera, gl, scene } = useThree();
+  const wallSegments = useMemo(() => computeWallSegments(roomPoints), [roomPoints]);
   const keysRef = useRef<Set<string>>(new Set());
   const yawRef = useRef(0);
   const pitchRef = useRef(0);
-  const draggingLookRef = useRef(false);
+  const rightDraggingLookRef = useRef(false);
   const lastPointerRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const pointerNdcRef = useRef<THREE.Vector2>(new THREE.Vector2(0, 0));
+  const pointerInCanvasRef = useRef(false);
   const bobPhaseRef = useRef(0);
   const lastTargetRef = useRef<string | null>(null);
   const raycastAccumRef = useRef(0);
@@ -45,7 +49,7 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
   const standPosRef = useRef<THREE.Vector3 | null>(null);
   const prevPostureIdRef = useRef<string | null>(null);
 
-  // Live Camera FOV & ToneMapping Exposure sync (works in ALL camera modes!)
+  // Live Camera FOV & ToneMapping Exposure sync (works across 3D modes)
   useEffect(() => {
     if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
       const pCam = camera as THREE.PerspectiveCamera;
@@ -63,9 +67,7 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
   // Enter First Person mode: place invisible player comfortably inside room at playerHeight
   useEffect(() => {
     if (!active) {
-      if (document.pointerLockElement === gl.domElement) {
-        document.exitPointerLock?.();
-      }
+      rightDraggingLookRef.current = false;
       if (lastTargetRef.current !== null) {
         lastTargetRef.current = null;
         onTargetChange(null);
@@ -75,20 +77,18 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
 
     camera.rotation.order = 'YXZ';
     const eyeY = Math.max(0.95, playerHeight - 0.12);
-    // Start near center-south looking slightly inward so room & furniture are framed immediately
     camera.position.set(0, eyeY, 1.35);
     yawRef.current = 0;
     pitchRef.current = -0.04;
     camera.rotation.set(pitchRef.current, yawRef.current, 0, 'YXZ');
-  }, [active, gl.domElement]);
+  }, [active]);
 
-  // Snap yaw/pitch cleanly when entering a sit or lie posture
+  // Snap yaw/pitch cleanly when entering or exiting a sit/lie posture
   useEffect(() => {
     const nextId = posture ? `${posture.kind}:${posture.itemId}` : null;
     if (nextId === prevPostureIdRef.current) return;
 
     if (posture) {
-      // Save standing spot before sitting/lying down
       if (!prevPostureIdRef.current) {
         standPosRef.current = camera.position.clone();
       }
@@ -99,7 +99,6 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
         pitchRef.current = pose.pitch;
       }
     } else if (prevPostureIdRef.current && standPosRef.current) {
-      // Gently step back to standing height near the saved position
       camera.position.set(
         standPosRef.current.x,
         Math.max(0.95, playerHeight - 0.12),
@@ -111,7 +110,7 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
     prevPostureIdRef.current = nextId;
   }, [posture, items, playerHeight, camera]);
 
-  // Pointer lock + drag-look + keyboard listeners in FPV mode
+  // Right-click hold look + WASD walking + Space-only stand-up listeners in FPV mode
   useEffect(() => {
     if (!active) return;
 
@@ -121,13 +120,19 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const k = e.key.toLowerCase();
-      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift', ' '].includes(k)) {
-        keysRef.current.add(k);
-        // Pressing WASD or Space while sitting/lying stands you right back up!
-        if (posture && ['w', 'a', 's', 'd', ' '].includes(k)) {
+
+      // When sitting or lying down, ONLY Space gets you up!
+      if (posture) {
+        if (e.code === 'Space' || e.key === ' ') {
+          e.preventDefault();
           onStandUp();
         }
+        return;
+      }
+
+      const k = e.key.toLowerCase();
+      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift'].includes(k)) {
+        keysRef.current.add(k);
       }
     };
 
@@ -137,92 +142,94 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
 
     const onBlur = () => {
       keysRef.current.clear();
-      draggingLookRef.current = false;
+      rightDraggingLookRef.current = false;
     };
 
-    const onPointerLock = () => {
-      onPointerLockChange(document.pointerLockElement === dom);
+    // Hold RIGHT CLICK to rotate first-person camera (left click is reserved for 1s hold interact!)
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 2) {
+        e.preventDefault();
+        rightDraggingLookRef.current = true;
+        lastPointerRef.current = { x: e.clientX, y: e.clientY };
+      }
     };
 
     const onMouseMove = (e: MouseEvent) => {
-      const sensitivity = 0.0022;
-      if (document.pointerLockElement === dom) {
-        yawRef.current -= e.movementX * sensitivity;
-        pitchRef.current = Math.max(
-          -Math.PI / 2 + 0.08,
-          Math.min(Math.PI / 2 - 0.08, pitchRef.current - e.movementY * sensitivity)
+      // Track live mouse cursor NDC on canvas for mouse-based interaction detection!
+      const rect = dom.getBoundingClientRect();
+      if (
+        e.clientX >= rect.left &&
+        e.clientX <= rect.right &&
+        e.clientY >= rect.top &&
+        e.clientY <= rect.bottom
+      ) {
+        pointerInCanvasRef.current = true;
+        pointerNdcRef.current.set(
+          ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+          -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
         );
-      } else if (draggingLookRef.current) {
-        const dx = e.clientX - lastPointerRef.current.x;
-        const dy = e.clientY - lastPointerRef.current.y;
-        lastPointerRef.current = { x: e.clientX, y: e.clientY };
-        yawRef.current -= dx * 0.0036;
-        pitchRef.current = Math.max(
-          -Math.PI / 2 + 0.08,
-          Math.min(Math.PI / 2 - 0.08, pitchRef.current - dy * 0.0036)
-        );
+      } else {
+        pointerInCanvasRef.current = false;
+      }
+
+      if (!rightDraggingLookRef.current) return;
+      const dx = e.clientX - lastPointerRef.current.x;
+      const dy = e.clientY - lastPointerRef.current.y;
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+      yawRef.current -= dx * 0.0038;
+      pitchRef.current = Math.max(
+        -Math.PI / 2 + 0.08,
+        Math.min(Math.PI / 2 - 0.08, pitchRef.current - dy * 0.0038)
+      );
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 2) {
+        rightDraggingLookRef.current = false;
       }
     };
 
-    const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 0) {
-        draggingLookRef.current = true;
-        lastPointerRef.current = { x: e.clientX, y: e.clientY };
-      }
-    };
-
-    const onMouseUp = () => {
-      draggingLookRef.current = false;
-    };
-
-    const onDoubleClick = () => {
-      // Double-click canvas locks pointer for seamless FPS mouse-look (single click/drag never traps user!)
-      if (document.pointerLockElement !== dom) {
-        dom.requestPointerLock?.();
-      }
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
-    document.addEventListener('pointerlockchange', onPointerLock);
-    window.addEventListener('mousemove', onMouseMove);
     dom.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
-    dom.addEventListener('dblclick', onDoubleClick);
+    dom.addEventListener('contextmenu', onContextMenu);
 
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
-      document.removeEventListener('pointerlockchange', onPointerLock);
-      window.removeEventListener('mousemove', onMouseMove);
       dom.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
-      dom.removeEventListener('dblclick', onDoubleClick);
+      dom.removeEventListener('contextmenu', onContextMenu);
       keysRef.current.clear();
+      rightDraggingLookRef.current = false;
     };
-  }, [active, gl.domElement, posture, onStandUp, onPointerLockChange]);
+  }, [active, gl.domElement, posture, onStandUp]);
 
   useFrame((_state, rawDelta) => {
     if (!active) return;
     const delta = Math.min(rawDelta, 0.08);
 
-    // Apply smooth FPS look orientation
     camera.rotation.order = 'YXZ';
     camera.rotation.y = yawRef.current;
     camera.rotation.x = pitchRef.current;
     camera.rotation.z = 0;
 
     if (posture) {
-      // Smoothly seat / recline camera onto the furniture piece
       const item = items.find((i) => i.id === posture.itemId);
       if (item) {
         const pose = computeInteractionPose(item, posture.kind, playerHeight);
         camera.position.lerp(pose.position, Math.min(1, delta * 9));
       }
     } else {
-      // Free First-Person Walking
       const keys = keysRef.current;
       const moveSpeed = (keys.has('shift') ? 3.8 : 2.25) * delta;
       const forward = new THREE.Vector3(-Math.sin(yawRef.current), 0, -Math.cos(yawRef.current));
@@ -236,7 +243,31 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
 
       const baseEyeY = Math.max(0.95, playerHeight - 0.12);
       if (move.lengthSq() > 0.000001) {
-        camera.position.add(move);
+        let nextX = camera.position.x + move.x;
+        let nextZ = camera.position.z + move.z;
+
+        // Solid Wall Collision (player radius 0.28m) — smoothly slides along walls, never walks through walls!
+        const playerRadius = 0.28;
+        for (let pass = 0; pass < 2; pass++) {
+          for (const seg of wallSegments) {
+            const dx = seg.end.x - seg.start.x;
+            const dz = seg.end.y - seg.start.y;
+            const lenSq = dx * dx + dz * dz || 1;
+            const t = ((nextX - seg.start.x) * dx + (nextZ - seg.start.y) * dz) / lenSq;
+            if (t < -0.15 || t > 1.15) continue;
+
+            const signedDist =
+              (nextX - seg.start.x) * seg.normalX + (nextZ - seg.start.y) * seg.normalZ;
+            if (signedDist < playerRadius) {
+              const push = playerRadius - signedDist;
+              nextX += seg.normalX * push;
+              nextZ += seg.normalZ * push;
+            }
+          }
+        }
+
+        camera.position.x = nextX;
+        camera.position.z = nextZ;
         bobPhaseRef.current += delta * (keys.has('shift') ? 11 : 7.8);
         const bobOffset = Math.sin(bobPhaseRef.current) * 0.015;
         camera.position.y = THREE.MathUtils.lerp(camera.position.y, baseEyeY + bobOffset, Math.min(1, delta * 14));
@@ -245,33 +276,37 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
       }
     }
 
-    // Center-screen crosshair raycast to detect nearby interactive furniture (~12Hz)
+    // Live mouse-cursor raycast for nearby interactive objects (~15Hz)
     raycastAccumRef.current += delta;
-    if (raycastAccumRef.current >= 0.08) {
+    if (raycastAccumRef.current >= 0.065) {
       raycastAccumRef.current = 0;
-      raycasterRef.current.setFromCamera(new THREE.Vector2(0, 0), camera);
-      raycasterRef.current.far = 5.2;
-
-      const interactables: THREE.Object3D[] = [];
-      scene.traverse((obj) => {
-        if (obj.userData?.interactItemId) {
-          interactables.push(obj);
-        }
-      });
 
       let hitItemId: string | null = null;
-      if (interactables.length > 0) {
-        const hits = raycasterRef.current.intersectObjects(interactables, true);
-        for (const hit of hits) {
-          let curr: THREE.Object3D | null = hit.object;
-          while (curr) {
-            if (curr.userData?.interactItemId) {
-              hitItemId = String(curr.userData.interactItemId);
-              break;
-            }
-            curr = curr.parent;
+      if (pointerInCanvasRef.current && !rightDraggingLookRef.current) {
+        raycasterRef.current.setFromCamera(pointerNdcRef.current, camera);
+        raycasterRef.current.far = 5.6;
+
+        const interactables: THREE.Object3D[] = [];
+        scene.traverse((obj) => {
+          if (obj.userData?.interactItemId) {
+            if (posture && obj.userData.interactItemId === posture.itemId) return;
+            interactables.push(obj);
           }
-          if (hitItemId) break;
+        });
+
+        if (interactables.length > 0) {
+          const hits = raycasterRef.current.intersectObjects(interactables, true);
+          for (const hit of hits) {
+            let curr: THREE.Object3D | null = hit.object;
+            while (curr) {
+              if (curr.userData?.interactItemId) {
+                hitItemId = String(curr.userData.interactItemId);
+                break;
+              }
+              curr = curr.parent;
+            }
+            if (hitItemId) break;
+          }
         }
       }
 

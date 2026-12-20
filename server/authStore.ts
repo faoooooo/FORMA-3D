@@ -33,15 +33,31 @@ function ensureLocalDirs() {
   if (!fs.existsSync(PROJECTS_DIR)) fs.mkdirSync(PROJECTS_DIR, { recursive: true });
 }
 
-// Persistent HMAC secret for signed session tokens
+function atomicWriteJson(filePath: string, data: unknown) {
+  ensureLocalDirs();
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+// Persistent & deterministic HMAC secret so tokens survive server restarts & Vercel cold starts
 let cachedSecret: string | null = null;
 function getAuthSecret(): string {
   if (cachedSecret) return cachedSecret;
+
   const fromEnv = (process.env.FORMA_AUTH_SECRET || process.env.AUTH_SECRET || '').trim();
   if (fromEnv) {
     cachedSecret = fromEnv;
     return cachedSecret;
   }
+
+  // On Vercel, derive a stable secret from KV_TOKEN or GEMINI_API_KEY so cold starts never break sessions
+  if (IS_VERCEL) {
+    const seed = KV_TOKEN || (process.env.GEMINI_API_KEY || '').trim() || 'forma3d-vercel-stable-seed-v1';
+    cachedSecret = crypto.createHash('sha256').update(`forma3d-session:${seed}`).digest('hex');
+    return cachedSecret;
+  }
+
   try {
     ensureLocalDirs();
     if (fs.existsSync(SECRET_FILE)) {
@@ -56,38 +72,44 @@ function getAuthSecret(): string {
     cachedSecret = generated;
     return cachedSecret;
   } catch {
-    cachedSecret = 'forma3d-fallback-ephemeral-secret-key-change-in-prod';
+    cachedSecret = crypto.createHash('sha256').update('forma3d-local-fallback-secret-v1').digest('hex');
     return cachedSecret;
   }
 }
 
-// Upstash / Vercel KV REST helpers (zero extra npm deps)
-async function kvGet<T>(key: string): Promise<T | null> {
-  const res = await fetch(`${KV_URL}/get/${encodeURIComponent(key)}`, {
-    headers: { Authorization: `Bearer ${KV_TOKEN}` },
-  });
-  if (!res.ok) return null;
-  const json = (await res.json()) as { result?: string | null };
-  if (!json.result) return null;
-  try {
-    return JSON.parse(json.result) as T;
-  } catch {
-    return null;
-  }
-}
-
-async function kvSet(key: string, value: unknown): Promise<void> {
-  const res = await fetch(`${KV_URL}/set/${encodeURIComponent(key)}`, {
+// Official Upstash Redis / Vercel KV REST JSON command API (no double-stringification!)
+async function kvCommand<T>(cmd: unknown[]): Promise<T | null> {
+  const res = await fetch(KV_URL, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${KV_TOKEN}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(JSON.stringify(value)),
+    body: JSON.stringify(cmd),
   });
   if (!res.ok) {
-    throw new Error(`KV storage error (${res.status})`);
+    throw new Error(`Cloud KV error (${res.status})`);
   }
+  const json = (await res.json()) as { result?: unknown; error?: string };
+  if (json.error) throw new Error(json.error);
+  return (json.result ?? null) as T | null;
+}
+
+async function kvGet<T>(key: string): Promise<T | null> {
+  const raw = await kvCommand<string | T>(['GET', key]);
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+  return raw as T;
+}
+
+async function kvSet(key: string, value: unknown): Promise<void> {
+  await kvCommand(['SET', key, JSON.stringify(value)]);
 }
 
 interface StoredUserRecord extends AuthUser {
@@ -113,7 +135,7 @@ function verifyPassword(password: string, salt: string, expectedHash: string): b
   return crypto.timingSafeEqual(a, b);
 }
 
-// Signed stateless Bearer token (30-day expiry)
+// Signed stateless session token (30-day expiry)
 interface TokenPayload {
   uid: string;
   email: string;
@@ -158,20 +180,28 @@ export function verifySessionToken(token?: string): AuthUser | null {
   }
 }
 
-// User store accessors
+// Local disk users map (keyed strictly by normalized lowercase email)
 function readLocalUsers(): Record<string, StoredUserRecord> {
   try {
     ensureLocalDirs();
     if (!fs.existsSync(USERS_FILE)) return {};
-    return JSON.parse(fs.readFileSync(USERS_FILE, 'utf8')) as Record<string, StoredUserRecord>;
+    const parsed = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return {};
+    // Normalize all keys so duplicate-case emails can never slip through
+    const normalized: Record<string, StoredUserRecord> = {};
+    for (const [k, rec] of Object.entries(parsed as Record<string, StoredUserRecord>)) {
+      if (rec && rec.email && rec.id) {
+        normalized[normalizeEmail(rec.email || k)] = { ...rec, email: normalizeEmail(rec.email || k) };
+      }
+    }
+    return normalized;
   } catch {
     return {};
   }
 }
 
 function writeLocalUsers(users: Record<string, StoredUserRecord>) {
-  ensureLocalDirs();
-  fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2), 'utf8');
+  atomicWriteJson(USERS_FILE, users);
 }
 
 async function getUserByEmail(emailNorm: string): Promise<StoredUserRecord | null> {
@@ -196,24 +226,28 @@ export async function registerUser(params: {
   name: string;
   email: string;
   password: string;
-}): Promise<{ ok: true; user: AuthUser; token: string } | { ok: false; error: string }> {
+}): Promise<{ ok: true; user: AuthUser; token: string } | { ok: false; status?: number; error: string }> {
   const name = params.name.trim();
   const email = normalizeEmail(params.email || '');
   const password = params.password || '';
 
   if (!name || name.length < 2) {
-    return { ok: false, error: 'Please enter your name (at least 2 characters).' };
+    return { ok: false, status: 400, error: 'Please enter your name (at least 2 characters).' };
   }
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return { ok: false, error: 'Please enter a valid email address.' };
+    return { ok: false, status: 400, error: 'Please enter a valid email address.' };
   }
   if (password.length < 6) {
-    return { ok: false, error: 'Password must be at least 6 characters.' };
+    return { ok: false, status: 400, error: 'Password must be at least 6 characters.' };
   }
 
   const existing = await getUserByEmail(email);
   if (existing) {
-    return { ok: false, error: 'An account with this email already exists. Please sign in.' };
+    return {
+      ok: false,
+      status: 409,
+      error: 'An account with this email already exists. Please sign in instead.',
+    };
   }
 
   const { hash, salt } = hashPassword(password);
@@ -262,6 +296,20 @@ export async function loginUser(params: {
   return { ok: true, user, token: createSessionToken(user) };
 }
 
+// Verify that a token belongs to a real stored user record
+export async function verifyLiveUserToken(token?: string): Promise<AuthUser | null> {
+  const payloadUser = verifySessionToken(token);
+  if (!payloadUser) return null;
+  const record = await getUserByEmail(normalizeEmail(payloadUser.email));
+  if (!record || record.id !== payloadUser.id) return null;
+  return {
+    id: record.id,
+    name: record.name,
+    email: record.email,
+    createdAt: record.createdAt,
+  };
+}
+
 // Per-user projects persistence
 function sanitizeUserId(userId: string): string {
   return userId.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -296,9 +344,8 @@ export async function saveUserProjects(userId: string, projects: Project[]): Pro
     return;
   }
 
-  ensureLocalDirs();
   const file = path.join(PROJECTS_DIR, `${safeId}.json`);
-  fs.writeFileSync(file, JSON.stringify(projects, null, 2), 'utf8');
+  atomicWriteJson(file, projects);
 }
 
 export async function deleteUserProject(userId: string, projectId: string): Promise<Project[]> {

@@ -56,6 +56,20 @@ function authHeaders(token?: string): HeadersInit {
   return headers;
 }
 
+export async function apiAuthStatus(): Promise<{
+  ok: boolean;
+  storageMode: AuthStorageMode;
+  persistent: boolean;
+}> {
+  try {
+    const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
+    if (!res.ok) return { ok: false, storageMode: 'ephemeral', persistent: false };
+    return await res.json();
+  } catch {
+    return { ok: false, storageMode: 'ephemeral', persistent: false };
+  }
+}
+
 export async function apiRegister(payload: {
   name: string;
   email: string;
@@ -69,6 +83,7 @@ export async function apiRegister(payload: {
 }> {
   const res = await fetch('/api/auth/register', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
@@ -87,10 +102,19 @@ export async function apiLogin(payload: {
 }> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   return await res.json();
+}
+
+export async function apiLogout(): Promise<void> {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+  } catch {
+    // ignore
+  }
 }
 
 export async function apiGetMe(token?: string): Promise<{
@@ -100,6 +124,7 @@ export async function apiGetMe(token?: string): Promise<{
 }> {
   try {
     const res = await fetch('/api/auth/me', {
+      credentials: 'same-origin',
       headers: authHeaders(token),
     });
     if (!res.ok) return { ok: false };
@@ -116,6 +141,7 @@ export async function apiFetchAccountProjects(token?: string): Promise<{
   error?: string;
 }> {
   const res = await fetch('/api/projects', {
+    credentials: 'same-origin',
     headers: authHeaders(token),
   });
   return await res.json();
@@ -127,6 +153,7 @@ export async function apiSaveAccountProjects(
 ): Promise<{ ok: boolean; count?: number; storageMode?: AuthStorageMode; error?: string }> {
   const res = await fetch('/api/projects', {
     method: 'PUT',
+    credentials: 'same-origin',
     headers: authHeaders(token),
     body: JSON.stringify({ projects }),
   });

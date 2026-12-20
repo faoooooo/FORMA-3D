@@ -185,9 +185,11 @@ export interface RoomItem {
   };
   color: string;
   secondaryColor?: string;
+  partColors?: Record<string, string>; // editable per-part colors (trim, panel, hardware, sill, frame, etc.)
   mountType: MountType;
   wallIndex?: number;
   elevation?: number; // height from floor in meters
+  seatHeight?: number; // auto-detected top-of-seat height from ground (meters)
   modelUrl?: string; // real .glb/.gltf 3D mesh URL (/api/models/xxx.glb or idb://...)
   textureAdjustments?: ModelTextureAdjustments;
   interactiveState?: {
@@ -249,7 +251,7 @@ export const DEFAULT_SCENE_SETTINGS: SceneSettings = {
   aoEnabled: true,
   aoIntensity: 0.75,
   environment: 'studio',
-  playerHeight: 1.7,
+  playerHeight: 1.83, // 6' 0" default standing height
   interactKey: 'e',
 };
 
