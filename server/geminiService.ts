@@ -472,6 +472,8 @@ Return ONLY valid JSON:
           imagesAnalyzed: visionImages.length,
           glbError: glbRes && !glbRes.ok ? glbRes.error : undefined,
           glbNeedsToken: glbRes && !glbRes.ok ? glbRes.needsToken : false,
+          glbColorWarning: glbRes?.ok ? glbRes.colorWarning : undefined,
+          glbHasColor: glbRes?.ok ? glbRes.hasColor : undefined,
         };
       } else {
         aiError = 'Metadata parse failed; using scraped product specs.';

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AuthUser, Project } from '../shared/types.js';
+import type { AuthUser, House, Project } from '../shared/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,6 +17,7 @@ const USE_KV = Boolean(KV_URL && KV_TOKEN);
 
 const DATA_DIR = IS_VERCEL ? '/tmp/forma3d_data' : path.resolve(__dirname, 'data');
 const PROJECTS_DIR = path.join(DATA_DIR, 'projects');
+const HOUSES_DIR = path.join(DATA_DIR, 'houses');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SECRET_FILE = path.join(DATA_DIR, '.secret');
 
@@ -31,6 +32,7 @@ export function getAuthStorageMode(): AuthStorageMode {
 function ensureLocalDirs() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   if (!fs.existsSync(PROJECTS_DIR)) fs.mkdirSync(PROJECTS_DIR, { recursive: true });
+  if (!fs.existsSync(HOUSES_DIR)) fs.mkdirSync(HOUSES_DIR, { recursive: true });
 }
 
 function atomicWriteJson(filePath: string, data: unknown) {
@@ -353,4 +355,38 @@ export async function deleteUserProject(userId: string, projectId: string): Prom
   const next = existing.filter((p) => p.id !== projectId);
   await saveUserProjects(userId, next);
   return next;
+}
+
+// Per-user modular Houses persistence
+export async function getUserHouses(userId: string): Promise<House[]> {
+  const safeId = sanitizeUserId(userId);
+  if (!safeId) return [];
+
+  if (USE_KV) {
+    const saved = await kvGet<House[]>(`forma3d:houses:${safeId}`);
+    return Array.isArray(saved) ? saved : [];
+  }
+
+  try {
+    ensureLocalDirs();
+    const file = path.join(HOUSES_DIR, `${safeId}.json`);
+    if (!fs.existsSync(file)) return [];
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Array.isArray(parsed) ? (parsed as House[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveUserHouses(userId: string, houses: House[]): Promise<void> {
+  const safeId = sanitizeUserId(userId);
+  if (!safeId) return;
+
+  if (USE_KV) {
+    await kvSet(`forma3d:houses:${safeId}`, houses);
+    return;
+  }
+
+  const file = path.join(HOUSES_DIR, `${safeId}.json`);
+  atomicWriteJson(file, houses);
 }

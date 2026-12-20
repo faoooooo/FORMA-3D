@@ -40,8 +40,32 @@ export interface GeneratedGlbResult {
   engine?: MeshEngineName;
   spaceId?: string;
   durationMs?: number;
+  hasColor?: boolean;
+  untexturedFallback?: boolean;
+  colorWarning?: string;
   error?: string;
   needsToken?: boolean;
+}
+
+// Inspects the binary GLB JSON chunk to determine if the model actually contains textures or vertex colors
+function detectGlbHasColor(buf: Buffer): boolean {
+  try {
+    if (buf.byteLength < 20) return true;
+    const magic = buf.readUInt32LE(0);
+    if (magic !== 0x46546c67) return true; // not glTF binary
+    const chunkLen = buf.readUInt32LE(12);
+    const chunkType = buf.readUInt32LE(16);
+    if (chunkType !== 0x4e4f534a || 20 + chunkLen > buf.byteLength) return true;
+    const jsonStr = buf.subarray(20, 20 + chunkLen).toString('utf8');
+    return (
+      jsonStr.includes('"baseColorTexture"') ||
+      jsonStr.includes('"textures"') ||
+      jsonStr.includes('"images"') ||
+      jsonStr.includes('"COLOR_0"')
+    );
+  } catch {
+    return true;
+  }
 }
 
 function saveOrProxyGlb(buf: Buffer, remoteUrl: string, prefix: string): string {
@@ -90,8 +114,9 @@ function extractGlbUrlFromGradioData(data: unknown[]): string | undefined {
     }
   };
   walk(data);
-  const textured = urls.find((u) => /textured|paint|color/i.test(u));
-  return textured || urls[urls.length - 1];
+  const nonWhite = urls.filter((u) => !/white_mesh|untextured|shape_only|geometry_only/i.test(u));
+  const textured = nonWhite.find((u) => /textured|paint|color|pbr/i.test(u));
+  return textured || nonWhite[0] || urls[urls.length - 1];
 }
 
 function extractErrorMsg(err: unknown): string {
@@ -199,11 +224,16 @@ async function generateWithHunyuanSpace(
     };
 
     let resultData: unknown[] = [];
+    let shapeOnlyFallback = false;
+    let colorWarning: string | undefined;
 
     if (cfg.shapeOnly && named['/shape_generation']) {
       // Fast Shape-Only (~15-20s! Skips 60s texture baking; user can Paint Bucket it!)
       const res = await client.predict('/shape_generation', buildArgs('/shape_generation'));
       resultData = Array.isArray(res.data) ? res.data : [res.data];
+      shapeOnlyFallback = true;
+      colorWarning =
+        'Shape Fast mode skips texture baking to finish faster — switch to Turbo or Balanced mode for full product colors.';
     } else if (named['/generation_all']) {
       try {
         const res = await client.predict('/generation_all', buildArgs('/generation_all'));
@@ -213,6 +243,8 @@ async function generateWithHunyuanSpace(
         if (named['/shape_generation'] && !isQuotaError(m)) {
           const res2 = await client.predict('/shape_generation', buildArgs('/shape_generation'));
           resultData = Array.isArray(res2.data) ? res2.data : [res2.data];
+          shapeOnlyFallback = true;
+          colorWarning = `Texture generation on ${spaceId} failed (${m.slice(0, 90)}), so a white shape-only mesh was returned. Use Paint Bucket / Parts or try another Space.`;
         } else {
           throw genAllErr;
         }
@@ -220,6 +252,8 @@ async function generateWithHunyuanSpace(
     } else if (named['/shape_generation']) {
       const res = await client.predict('/shape_generation', buildArgs('/shape_generation'));
       resultData = Array.isArray(res.data) ? res.data : [res.data];
+      shapeOnlyFallback = true;
+      colorWarning = `${spaceId} only exposes shape generation (no textures). Try TRELLIS.2 or TripoSG for textured color models.`;
     } else {
       const firstEp = Object.keys(named).find((k) => /gen|3d|mesh|run|predict/i.test(k));
       if (!firstEp) throw new Error(`No generation endpoint found on ${spaceId}`);
@@ -232,9 +266,18 @@ async function generateWithHunyuanSpace(
       throw new Error(`${spaceId} completed without returning a .GLB file.`);
     }
 
-    const localUrl = IS_VERCEL
-      ? `/api/model-proxy?url=${encodeURIComponent(glbUrl)}`
-      : saveOrProxyGlb(await downloadBinary(glbUrl, authHeaders), glbUrl, engine.replace(/[^a-z0-9]/gi, '_'));
+    let localUrl: string;
+    let hasColor = !shapeOnlyFallback;
+    if (IS_VERCEL) {
+      localUrl = `/api/model-proxy?url=${encodeURIComponent(glbUrl)}`;
+    } else {
+      const glbBuf = await downloadBinary(glbUrl, authHeaders);
+      hasColor = detectGlbHasColor(glbBuf);
+      if (!hasColor && !colorWarning) {
+        colorWarning = `${spaceId} returned a geometry-only mesh with no texture map. Try Turbo/Balanced mode, TRELLIS.2, or paint it in the 3D Editor.`;
+      }
+      localUrl = saveOrProxyGlb(glbBuf, glbUrl, engine.replace(/[^a-z0-9]/gi, '_'));
+    }
     return {
       ok: true,
       modelUrl: localUrl,
@@ -242,6 +285,9 @@ async function generateWithHunyuanSpace(
       engine,
       spaceId,
       durationMs: Date.now() - t0,
+      hasColor,
+      untexturedFallback: shapeOnlyFallback || !hasColor,
+      colorWarning,
     };
   } catch (err) {
     const msg = extractErrorMsg(err);
@@ -369,22 +415,39 @@ async function generateWithTripoSG(
     const meshData = Array.isArray(meshRes.data) ? meshRes.data : [meshRes.data];
 
     let finalData = meshData;
+    let colorWarning: string | undefined;
+    let untexturedFallback = false;
     if (speedMode !== 'fast_shape') {
       try {
         const texRes = await client.predict('/run_texture', [segImg, meshData[0], 42]);
         const texData = Array.isArray(texRes.data) ? texRes.data : [texRes.data];
-        if (extractGlbUrlFromGradioData(texData)) finalData = texData;
-      } catch {
-        // keep clean mesh
+        if (extractGlbUrlFromGradioData(texData)) {
+          finalData = texData;
+        } else {
+          untexturedFallback = true;
+          colorWarning = 'TripoSG texture pass returned no textured GLB; using shape-only mesh.';
+        }
+      } catch (texErr) {
+        untexturedFallback = true;
+        colorWarning = `TripoSG texture baking failed (${extractErrorMsg(texErr).slice(0, 80)}); returned untextured mesh.`;
       }
+    } else {
+      untexturedFallback = true;
+      colorWarning = 'Shape Fast mode skips texture baking — use Turbo or Balanced mode for full colors.';
     }
 
     const glbUrl = extractGlbUrlFromGradioData(finalData);
     if (!glbUrl) throw new Error('TripoSG did not return a .GLB URL.');
 
-    const localUrl = IS_VERCEL
-      ? `/api/model-proxy?url=${encodeURIComponent(glbUrl)}`
-      : saveOrProxyGlb(await downloadBinary(glbUrl, authHeaders), glbUrl, 'triposg');
+    let localUrl: string;
+    let hasColor = !untexturedFallback;
+    if (IS_VERCEL) {
+      localUrl = `/api/model-proxy?url=${encodeURIComponent(glbUrl)}`;
+    } else {
+      const glbBuf = await downloadBinary(glbUrl, authHeaders);
+      hasColor = detectGlbHasColor(glbBuf);
+      localUrl = saveOrProxyGlb(glbBuf, glbUrl, 'triposg');
+    }
     return {
       ok: true,
       modelUrl: localUrl,
@@ -392,6 +455,9 @@ async function generateWithTripoSG(
       engine: 'triposg',
       spaceId,
       durationMs: Date.now() - t0,
+      hasColor,
+      untexturedFallback: untexturedFallback || !hasColor,
+      colorWarning,
     };
   } catch (err) {
     const msg = extractErrorMsg(err);

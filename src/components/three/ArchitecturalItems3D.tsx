@@ -903,6 +903,7 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
           url={item.modelUrl}
           targetDimensions={item.dimensions}
           textureAdjustments={item.textureAdjustments}
+          autoTrimBottom={!item.skipAutoTrim}
           measureSeat={!ghost && isSeat && item.seatHeight === undefined}
           onSeatHeightDetected={onSeatHeightDetected}
         />

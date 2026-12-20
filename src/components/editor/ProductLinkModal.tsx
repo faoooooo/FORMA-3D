@@ -75,6 +75,7 @@ export const ProductLinkModal: React.FC<ProductLinkModalProps> = ({
   const [editName, setEditName] = useState('');
   const [editDims, setEditDims] = useState({ width: 1, depth: 0.8, height: 0.8 });
   const [modelUrl, setModelUrl] = useState<string | undefined>();
+  const [skipAutoTrim, setSkipAutoTrim] = useState(false);
   const [meshEngine, setMeshEngine] = useState<AnalyzeProductResponse['meshEngine']>();
   const [durationMs, setDurationMs] = useState<number | undefined>();
 
@@ -205,10 +206,13 @@ export const ProductLinkModal: React.FC<ProductLinkModalProps> = ({
       setEditName(res.name);
       setEditDims(res.dimensions);
       setModelUrl(persistedUrl);
+      setSkipAutoTrim(false);
       setMeshEngine(res.meshEngine);
       setDurationMs(res.meshDurationMs);
       if (res.glbError) {
         setGlbStatus({ text: res.glbError, needsToken: res.glbNeedsToken });
+      } else if (res.glbColorWarning) {
+        setGlbStatus({ text: res.glbColorWarning });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to generate .GLB mesh.');
@@ -247,8 +251,12 @@ export const ProductLinkModal: React.FC<ProductLinkModalProps> = ({
       if (res.ok && res.modelUrl) {
         const persistedUrl = await persistModelUrlIfNeeded(res.modelUrl);
         setModelUrl(persistedUrl);
+        setSkipAutoTrim(false);
         setMeshEngine(res.engine);
         setDurationMs(res.durationMs);
+        if (res.colorWarning) {
+          setGlbStatus({ text: res.colorWarning });
+        }
       } else {
         setGlbStatus({
           text: res.error || `Could not generate .GLB on ${selectedSpace}.`,
@@ -280,6 +288,7 @@ export const ProductLinkModal: React.FC<ProductLinkModalProps> = ({
       mountType: result.mountType,
       elevation: result.mountType === 'wall' ? 1.3 : 0,
       modelUrl,
+      skipAutoTrim,
       productMeta: {
         ...result.productMeta,
         meshEngine,
@@ -754,9 +763,11 @@ export const ProductLinkModal: React.FC<ProductLinkModalProps> = ({
           initialDimensions={editDims}
           unit={unit}
           activePalette={activePalette}
+          autoTrimBottom={!skipAutoTrim}
           onClose={() => setShowMeshEditor(false)}
           onSave={({ modelUrl: nextUrl, dimensions: nextDims }) => {
             setModelUrl(nextUrl);
+            setSkipAutoTrim(true);
             setEditDims(nextDims);
             setShowMeshEditor(false);
           }}

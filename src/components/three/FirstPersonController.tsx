@@ -18,6 +18,9 @@ interface FirstPersonControllerProps {
   roomPoints: Point2D[];
   posture: ActivePosture | null;
   items: RoomItem[];
+  isMobile?: boolean;
+  mobileMoveRef?: React.MutableRefObject<{ x: number; y: number }>;
+  mobileLookRef?: React.MutableRefObject<{ dx: number; dy: number }>;
   onStandUp: () => void;
   onTargetChange: (itemId: string | null) => void;
 }
@@ -30,6 +33,9 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
   roomPoints,
   posture,
   items,
+  isMobile = false,
+  mobileMoveRef,
+  mobileLookRef,
   onStandUp,
   onTargetChange,
 }) => {
@@ -218,6 +224,17 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
     if (!active) return;
     const delta = Math.min(rawDelta, 0.08);
 
+    // Consume mobile right-side touch-look delta (only populated on mobile touch devices)
+    if (mobileLookRef && (mobileLookRef.current.dx !== 0 || mobileLookRef.current.dy !== 0)) {
+      yawRef.current -= mobileLookRef.current.dx * 0.0046;
+      pitchRef.current = Math.max(
+        -Math.PI / 2 + 0.08,
+        Math.min(Math.PI / 2 - 0.08, pitchRef.current - mobileLookRef.current.dy * 0.0046)
+      );
+      mobileLookRef.current.dx = 0;
+      mobileLookRef.current.dy = 0;
+    }
+
     camera.rotation.order = 'YXZ';
     camera.rotation.y = yawRef.current;
     camera.rotation.x = pitchRef.current;
@@ -240,6 +257,12 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
       if (keys.has('s') || keys.has('arrowdown')) move.addScaledVector(forward, -moveSpeed);
       if (keys.has('d') || keys.has('arrowright')) move.addScaledVector(right, moveSpeed);
       if (keys.has('a') || keys.has('arrowleft')) move.addScaledVector(right, -moveSpeed);
+
+      // Virtual joystick vector (mobile only)
+      if (mobileMoveRef && (Math.abs(mobileMoveRef.current.x) > 0.05 || Math.abs(mobileMoveRef.current.y) > 0.05)) {
+        move.addScaledVector(forward, mobileMoveRef.current.y * moveSpeed);
+        move.addScaledVector(right, mobileMoveRef.current.x * moveSpeed);
+      }
 
       const baseEyeY = Math.max(0.95, playerHeight - 0.12);
       if (move.lengthSq() > 0.000001) {
@@ -282,8 +305,12 @@ export const FirstPersonController: React.FC<FirstPersonControllerProps> = ({
       raycastAccumRef.current = 0;
 
       let hitItemId: string | null = null;
-      if (pointerInCanvasRef.current && !rightDraggingLookRef.current) {
-        raycasterRef.current.setFromCamera(pointerNdcRef.current, camera);
+      const canRay = isMobile || (pointerInCanvasRef.current && !rightDraggingLookRef.current);
+      if (canRay) {
+        raycasterRef.current.setFromCamera(
+          isMobile ? new THREE.Vector2(0, 0) : pointerNdcRef.current,
+          camera
+        );
         raycasterRef.current.far = 5.6;
 
         const interactables: THREE.Object3D[] = [];

@@ -1,6 +1,7 @@
-import type { Project } from '../../shared/types';
+import type { House, Project } from '../../shared/types';
 
 const PROJECTS_KEY = 'forma3d_projects_v1';
+const HOUSES_KEY = 'forma3d_houses_v1';
 const THEME_KEY = 'forma3d_theme_v1';
 const API_KEY_STORAGE = 'forma3d_gemini_api_key_v1';
 const MODEL_STORAGE = 'forma3d_gemini_model_v1';
@@ -235,4 +236,51 @@ export function saveProjects(projects: Project[]) {
   } catch (err) {
     console.warn('Could not save projects to localStorage (possibly large wallpaper image):', err);
   }
+}
+
+export function loadHouses(): House[] {
+  try {
+    const raw = localStorage.getItem(HOUSES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as House[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHouses(houses: House[]) {
+  try {
+    localStorage.setItem(HOUSES_KEY, JSON.stringify(houses));
+  } catch (err) {
+    console.warn('Could not save houses to localStorage:', err);
+  }
+}
+
+export function createHouse(name = 'New Modular House', initialProjects: Project[] = []): House {
+  const now = new Date().toISOString();
+  let cursorX = 0;
+  const rooms = initialProjects.slice(0, 1).map((p) => {
+    const xs = p.room.points.map((pt) => pt.x);
+    const minX = xs.length ? Math.min(...xs) : -2.5;
+    const maxX = xs.length ? Math.max(...xs) : 2.5;
+    const offsetX = cursorX;
+    cursorX += maxX - minX + 0.5;
+    return {
+      id: `hroom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      projectId: p.id,
+      label: p.name,
+      offsetX,
+      offsetZ: 0,
+      rotationY: 0,
+    };
+  });
+  return {
+    id: `house-${Date.now()}`,
+    name,
+    createdAt: now,
+    updatedAt: now,
+    unit: initialProjects[0]?.unit || 'imperial',
+    rooms,
+  };
 }

@@ -191,6 +191,7 @@ export interface RoomItem {
   elevation?: number; // height from floor in meters
   seatHeight?: number; // auto-detected top-of-seat height from ground (meters)
   modelUrl?: string; // real .glb/.gltf 3D mesh URL (/api/models/xxx.glb or idb://...)
+  skipAutoTrim?: boolean; // true once user manually cropped/edited in GLB Editor
   textureAdjustments?: ModelTextureAdjustments;
   interactiveState?: {
     isOn?: boolean;
@@ -266,6 +267,25 @@ export interface Project {
   items: RoomItem[];
   palettes: ColorPalette[];
   activePaletteId?: string;
+  sceneSettings?: Partial<SceneSettings>;
+}
+
+export interface HouseRoomInstance {
+  id: string;
+  projectId: string;
+  label?: string;
+  offsetX: number; // meters
+  offsetZ: number; // meters
+  rotationY: number; // radians
+}
+
+export interface House {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  unit: 'imperial' | 'metric';
+  rooms: HouseRoomInstance[];
   sceneSettings?: Partial<SceneSettings>;
 }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Plus,
   Sun,
@@ -16,13 +16,18 @@ import {
   Cloud,
   RefreshCw,
   CheckCircle2,
+  Upload,
+  FileDown,
+  Home,
 } from 'lucide-react';
-import type { AuthUser, Project } from '../../shared/types';
+import type { AuthUser, House, Project } from '../../shared/types';
 import type { AuthStorageMode } from '../lib/authApi';
 import { formatArea, formatLength, polygonArea, polygonBounds } from '../../shared/geometry';
+import { exportRoomToJson, importRoomFromJson } from '../lib/roomExport';
 
 interface DashboardProps {
   projects: Project[];
+  houses: House[];
   theme: 'dark' | 'light';
   hasAiKey: boolean;
   user: AuthUser | null;
@@ -38,6 +43,10 @@ interface DashboardProps {
   onOpenProject: (id: string) => void;
   onDuplicateProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
+  onImportProject: (project: Project) => void;
+  onCreateHouse: () => void;
+  onOpenHouse: (id: string) => void;
+  onDeleteHouse: (id: string) => void;
 }
 
 const FloorplanMiniSvg: React.FC<{ project: Project }> = ({ project }) => {
@@ -79,6 +88,79 @@ const FloorplanMiniSvg: React.FC<{ project: Project }> = ({ project }) => {
   );
 };
 
+const HouseMiniSvg: React.FC<{ house: House; projects: Project[] }> = ({ house, projects }) => {
+  const projectMap = new Map<string, Project>();
+  for (const p of projects) projectMap.set(p.id, p);
+
+  const shapes: Array<{
+    key: string;
+    path: string;
+    color: string;
+    tx: number;
+    tz: number;
+    rotDeg: number;
+  }> = [];
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  for (const inst of house.rooms) {
+    const p = projectMap.get(inst.projectId);
+    if (!p || p.room.points.length < 3) continue;
+    const cos = Math.cos(inst.rotationY);
+    const sin = Math.sin(inst.rotationY);
+    for (const pt of p.room.points) {
+      const wx = inst.offsetX + pt.x * cos + pt.y * sin;
+      const wz = inst.offsetZ - pt.x * sin + pt.y * cos;
+      minX = Math.min(minX, wx);
+      maxX = Math.max(maxX, wx);
+      minZ = Math.min(minZ, wz);
+      maxZ = Math.max(maxZ, wz);
+    }
+    const path = p.room.points.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ') + ' Z';
+    shapes.push({
+      key: inst.id,
+      path,
+      color: p.room.floorColor,
+      tx: inst.offsetX,
+      tz: inst.offsetZ,
+      rotDeg: (-inst.rotationY * 180) / Math.PI,
+    });
+  }
+
+  if (shapes.length === 0 || !Number.isFinite(minX)) {
+    return (
+      <div className="w-full h-full flex items-center justify-center text-slate-400">
+        <Home className="w-10 h-10 opacity-40" />
+      </div>
+    );
+  }
+
+  const pad = 0.9;
+  const w = Math.max(2, maxX - minX + pad * 2);
+  const h = Math.max(2, maxZ - minZ + pad * 2);
+  const vb = `${minX - pad} ${minZ - pad} ${w} ${h}`;
+
+  return (
+    <svg viewBox={vb} className="w-full h-full">
+      {shapes.map((s) => (
+        <g key={s.key} transform={`translate(${s.tx} ${s.tz}) rotate(${s.rotDeg})`}>
+          <path
+            d={s.path}
+            fill={s.color}
+            fillOpacity="0.32"
+            stroke="#818cf8"
+            strokeWidth={Math.max(w, h) * 0.02}
+            strokeLinejoin="round"
+          />
+        </g>
+      ))}
+    </svg>
+  );
+};
+
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
@@ -86,6 +168,7 @@ interface BeforeInstallPromptEvent extends Event {
 
 export const Dashboard: React.FC<DashboardProps> = ({
   projects,
+  houses,
   theme,
   hasAiKey,
   user,
@@ -101,9 +184,33 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onOpenProject,
   onDuplicateProject,
   onDeleteProject,
+  onImportProject,
+  onCreateHouse,
+  onOpenHouse,
+  onDeleteHouse,
 }) => {
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
+  const [activeTab, setActiveTab] = useState<'rooms' | 'houses'>('rooms');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImporting(true);
+    setImportError(null);
+    try {
+      const imported = await importRoomFromJson(file);
+      onImportProject(imported);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to import room JSON.');
+    } finally {
+      setImporting(false);
+    }
+  };
 
   const initials = user
     ? user.name
@@ -288,22 +395,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
       {/* Main Content */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-7 sm:py-10">
         {/* Hero Header */}
-        <div className="mb-8 sm:mb-10 flex flex-col md:flex-row md:items-end justify-between gap-5">
+        <div className="mb-6 sm:mb-8 flex flex-col md:flex-row md:items-end justify-between gap-5">
           <div>
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-600 dark:text-indigo-300 text-[11px] sm:text-xs font-medium mb-3">
               <Sparkles className="w-3.5 h-3.5 shrink-0" /> Paste any furniture link → real dimensions & 3D .GLB
             </div>
             <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
-              {user ? `${user.name.split(' ')[0]}'s Room Projects` : 'Your Room Projects'}
+              {user
+                ? `${user.name.split(' ')[0]}'s ${activeTab === 'houses' ? 'Modular Houses' : 'Room Projects'}`
+                : activeTab === 'houses'
+                  ? 'Your Modular Houses'
+                  : 'Your Room Projects'}
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5 max-w-xl">
-              {user ? (
+              {activeTab === 'houses' ? (
+                'Combine multiple saved rooms into one unified 3D house. Add, remove, or reposition rooms modularly — double-click any room to edit it.'
+              ) : user ? (
                 <>
-                  Signed in as <strong className="text-slate-700 dark:text-slate-200">{user.email}</strong> — all rooms automatically save to your account.
+                  Signed in as <strong className="text-slate-700 dark:text-slate-200">{user.email}</strong> — all rooms & houses automatically save to your account.
                 </>
               ) : (
                 <>
-                  Sketch your floorplan in 2D, customize walls & flooring in 3D, or{' '}
+                  Sketch your floorplan in 2D, export/import rooms as JSON, or{' '}
                   <button
                     type="button"
                     onClick={() => onOpenAuth('register')}
@@ -317,25 +430,156 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
-            <button
-              type="button"
-              onClick={onLoadSample}
-              className="flex-1 sm:flex-none justify-center px-4 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 flex items-center gap-2 transition"
-            >
-              <Layers className="w-4 h-4 text-indigo-400" /> Load Demo Studio
-            </button>
-            <button
-              type="button"
-              onClick={onNewProject}
-              className="flex-1 sm:flex-none justify-center px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/25 flex items-center gap-2 transition"
-            >
-              <Plus className="w-4 h-4" /> New Room Project
-            </button>
+          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+            {activeTab === 'rooms' ? (
+              <>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".json,.forma3d.json,application/json"
+                  onChange={handleImportFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={importing}
+                  onClick={() => importInputRef.current?.click()}
+                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 disabled:opacity-60 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition"
+                >
+                  <Upload className="w-4 h-4 text-emerald-400" />
+                  {importing ? 'Importing...' : 'Import Room'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onLoadSample}
+                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition"
+                >
+                  <Layers className="w-4 h-4 text-indigo-400" /> Demo Studio
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewProject}
+                  className="px-4 sm:px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/25 flex items-center gap-1.5 transition"
+                >
+                  <Plus className="w-4 h-4" /> New Room
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={onCreateHouse}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/25 flex items-center gap-2 transition"
+              >
+                <Plus className="w-4 h-4" /> New House
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Projects Grid */}
+        {/* Rooms / Houses Segmented Switcher */}
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center p-1 rounded-2xl bg-slate-200/70 dark:bg-white/[0.06] border border-slate-200 dark:border-white/[0.07]">
+            <button
+              type="button"
+              onClick={() => setActiveTab('rooms')}
+              className={`px-4 py-1.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition ${
+                activeTab === 'rooms'
+                  ? 'bg-white dark:bg-[#161925] text-indigo-600 dark:text-indigo-300 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" /> Rooms ({projects.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('houses')}
+              className={`px-4 py-1.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition ${
+                activeTab === 'houses'
+                  ? 'bg-white dark:bg-[#161925] text-indigo-600 dark:text-indigo-300 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Home className="w-3.5 h-3.5" /> Houses ({houses.length})
+            </button>
+          </div>
+
+          {importError && (
+            <div className="px-3 py-1.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-500 text-xs font-medium">
+              {importError}
+            </div>
+          )}
+        </div>
+
+        {/* Houses Grid */}
+        {activeTab === 'houses' ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5 sm:gap-6">
+            <button
+              type="button"
+              onClick={onCreateHouse}
+              className="group min-h-[270px] rounded-2xl border-2 border-dashed border-slate-300 dark:border-white/12 hover:border-indigo-500 dark:hover:border-indigo-400/70 bg-white/60 dark:bg-white/[0.02] hover:bg-indigo-50/40 dark:hover:bg-indigo-500/[0.05] p-6 flex flex-col items-center justify-center text-center transition-all"
+            >
+              <div className="w-14 h-14 rounded-2xl bg-indigo-500/10 group-hover:bg-indigo-500/20 border border-indigo-500/20 flex items-center justify-center mb-4 transition">
+                <Home className="w-7 h-7 text-indigo-500 dark:text-indigo-400" />
+              </div>
+              <div className="font-semibold text-base text-slate-900 dark:text-white">
+                Create Modular House
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-[220px]">
+                Snap multiple room files together in one 3D space. Add/remove rooms anytime & double-click to edit.
+              </p>
+            </button>
+
+            {houses.map((house) => (
+              <div
+                key={house.id}
+                onClick={() => onOpenHouse(house.id)}
+                className="group cursor-pointer rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12141b] hover:border-indigo-500/50 hover:shadow-xl hover:shadow-indigo-500/10 overflow-hidden flex flex-col transition-all"
+              >
+                <div className="relative h-44 bg-slate-100/90 dark:bg-[#0d0f15] p-5 border-b border-slate-200/70 dark:border-white/[0.06]">
+                  <HouseMiniSvg house={house} projects={projects} />
+                  <div className="absolute top-3 left-3">
+                    <span className="px-2 py-0.5 rounded-md bg-black/55 backdrop-blur-sm text-[11px] font-mono text-white">
+                      {house.rooms.length} {house.rooms.length === 1 ? 'room' : 'rooms'}
+                    </span>
+                  </div>
+                  <div className="absolute top-3 right-3 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteHouse(house.id);
+                      }}
+                      title="Delete house (keeps all original room files)"
+                      className="p-1.5 rounded-lg bg-black/65 hover:bg-rose-600 text-white transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="font-semibold text-base text-slate-900 dark:text-white group-hover:text-indigo-500 dark:group-hover:text-indigo-400 transition truncate">
+                        {house.name}
+                      </h3>
+                      <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-indigo-400 shrink-0 mt-0.5 transition" />
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      Updated {new Date(house.updatedAt).toLocaleDateString()}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-white/[0.06]">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Modular 3D</span>
+                    <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+                      Open House →
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+        /* Projects Grid */
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5 sm:gap-6">
           {/* Create New Card */}
           <button
@@ -377,6 +621,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     </span>
                   </div>
                   <div className="absolute top-3 right-3 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void exportRoomToJson(proj);
+                      }}
+                      title="Export room as JSON (.forma3d.json)"
+                      className="p-1.5 rounded-lg bg-black/65 hover:bg-indigo-600 text-white transition"
+                    >
+                      <FileDown className="w-3.5 h-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -459,6 +714,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             );
           })}
         </div>
+        )}
       </main>
     </div>
   );

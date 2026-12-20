@@ -1,4 +1,4 @@
-import type { AuthUser, Project } from '../../shared/types';
+import type { AuthUser, House, Project } from '../../shared/types';
 
 const TOKEN_KEY = 'forma3d_auth_token_v1';
 const USER_KEY = 'forma3d_auth_user_v1';
@@ -44,6 +44,25 @@ export function loadUserLocalProjectsCache(userId: string): Project[] {
 export function saveUserLocalProjectsCache(userId: string, projects: Project[]) {
   try {
     localStorage.setItem(`forma3d_user_projects_${userId}`, JSON.stringify(projects));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadUserLocalHousesCache(userId: string): House[] {
+  try {
+    const raw = localStorage.getItem(`forma3d_user_houses_${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as House[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveUserLocalHousesCache(userId: string, houses: House[]) {
+  try {
+    localStorage.setItem(`forma3d_user_houses_${userId}`, JSON.stringify(houses));
   } catch {
     // ignore quota errors
   }
@@ -156,6 +175,32 @@ export async function apiSaveAccountProjects(
     credentials: 'same-origin',
     headers: authHeaders(token),
     body: JSON.stringify({ projects }),
+  });
+  return await res.json();
+}
+
+export async function apiFetchAccountHouses(token?: string): Promise<{
+  ok: boolean;
+  houses?: House[];
+  storageMode?: AuthStorageMode;
+  error?: string;
+}> {
+  const res = await fetch('/api/houses', {
+    credentials: 'same-origin',
+    headers: authHeaders(token),
+  });
+  return await res.json();
+}
+
+export async function apiSaveAccountHouses(
+  houses: House[],
+  token?: string
+): Promise<{ ok: boolean; count?: number; storageMode?: AuthStorageMode; error?: string }> {
+  const res = await fetch('/api/houses', {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: authHeaders(token),
+    body: JSON.stringify({ houses }),
   });
   return await res.json();
 }

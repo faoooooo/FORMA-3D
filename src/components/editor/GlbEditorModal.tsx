@@ -26,6 +26,7 @@ import type { ColorPalette } from '../../../shared/types';
 import { formatLength } from '../../../shared/geometry';
 import { apiUploadGlb } from '../../lib/api';
 import { resolveModelLoadUrl, saveGlbToBrowser } from '../../lib/modelStore';
+import { autoTrimBottomAndMeasure } from '../../lib/glbAutoTrim';
 
 type EditorTool = 'orbit' | 'parts' | 'crop' | 'erase' | 'bucket' | 'brush';
 
@@ -59,6 +60,7 @@ interface GlbEditorModalProps {
   initialDimensions: { width: number; depth: number; height: number };
   unit: 'imperial' | 'metric';
   activePalette?: ColorPalette;
+  autoTrimBottom?: boolean;
   onClose: () => void;
   onSave: (result: {
     modelUrl: string;
@@ -100,7 +102,25 @@ function attachEditableCanvasTexture(mesh: THREE.Mesh): TextureCanvasInfo {
       ctx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
     }
   } else {
-    ctx.fillStyle = `#${stdMat.color.getHexString()}`;
+    // Preserve vertex color average when no image texture exists so color isn't wiped to white!
+    const colAttr = mesh.geometry.attributes.color;
+    if (colAttr && colAttr.count > 0) {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      const step = Math.max(1, Math.floor(colAttr.count / 1200));
+      let n = 0;
+      for (let i = 0; i < colAttr.count; i += step) {
+        r += colAttr.getX(i);
+        g += colAttr.getY(i);
+        b += colAttr.getZ(i);
+        n++;
+      }
+      const avg = new THREE.Color(r / n, g / n, b / n);
+      ctx.fillStyle = `#${avg.getHexString()}`;
+    } else {
+      ctx.fillStyle = `#${stdMat.color.getHexString()}`;
+    }
     ctx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
   }
 
@@ -128,7 +148,8 @@ function attachEditableCanvasTexture(mesh: THREE.Mesh): TextureCanvasInfo {
 
   stdMat.map = texture;
   stdMat.color.set('#ffffff');
-  stdMat.vertexColors = false;
+  // Keep vertex colors active if the mesh has them and no raster map was present
+  stdMat.vertexColors = Boolean(!origMat || !((origMat as THREE.MeshStandardMaterial).map) ? mesh.geometry.attributes.color : false);
   stdMat.needsUpdate = true;
   mesh.material = stdMat;
 
@@ -383,6 +404,7 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
   initialDimensions,
   unit,
   activePalette,
+  autoTrimBottom = true,
   onClose,
   onSave,
 }) => {
@@ -443,12 +465,9 @@ export const GlbEditorModal: React.FC<GlbEditorModalProps> = ({
         const root = gltf.scene.clone(true);
         root.updateMatrixWorld(true);
 
-        // Compute raw world bounding box
-        const rawBox = new THREE.Box3().setFromObject(root);
-        const rawSize = new THREE.Vector3();
-        const rawCenter = new THREE.Vector3();
-        rawBox.getSize(rawSize);
-        rawBox.getCenter(rawCenter);
+        // Apply the exact same 3% bottom crop + tight triangle auto-fit used on spawn
+        const { tightBox: rawBox, tightSize: rawSize, tightCenter: rawCenter } =
+          autoTrimBottomAndMeasure(root, autoTrimBottom ? 0.03 : 0);
 
         const sx = initialDimensions.width / Math.max(0.001, rawSize.x);
         const sy = initialDimensions.height / Math.max(0.001, rawSize.y);

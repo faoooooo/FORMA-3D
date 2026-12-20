@@ -83,6 +83,8 @@ export interface AnalyzeProductResponse {
   aiError?: string;
   glbError?: string;
   glbNeedsToken?: boolean;
+  glbColorWarning?: string;
+  glbHasColor?: boolean;
 }
 
 export async function apiAnalyzeProduct(payload: {
@@ -127,6 +129,9 @@ export async function apiGenerateGlb(payload: {
     | 'custom_gradio';
   spaceId?: string;
   durationMs?: number;
+  hasColor?: boolean;
+  untexturedFallback?: boolean;
+  colorWarning?: string;
   error?: string;
   needsToken?: boolean;
 }> {

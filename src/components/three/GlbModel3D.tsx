@@ -5,11 +5,13 @@ import type { ModelTextureAdjustments } from '../../../shared/types';
 import { resolveModelLoadUrl } from '../../lib/modelStore';
 import { applyTextureAdjustmentsToObject } from '../../lib/textureAdjust';
 import { measureSeatHeightFromObject3D } from '../../lib/interactions';
+import { autoTrimBottomAndMeasure } from '../../lib/glbAutoTrim';
 
 interface GlbModel3DProps {
   url: string;
   targetDimensions: { width: number; depth: number; height: number };
   textureAdjustments?: ModelTextureAdjustments;
+  autoTrimBottom?: boolean; // cuts bottom 3% & tight-fits mesh triangles to exact size box
   measureSeat?: boolean;
   onSeatHeightDetected?: (seatHeightM: number) => void;
 }
@@ -18,6 +20,7 @@ export const GlbModel3D: React.FC<GlbModel3DProps> = ({
   url,
   targetDimensions,
   textureAdjustments,
+  autoTrimBottom = true,
   measureSeat = false,
   onSeatHeightDetected,
 }) => {
@@ -46,12 +49,15 @@ export const GlbModel3D: React.FC<GlbModel3DProps> = ({
           if (!active) return;
           const root = gltf.scene.clone(true);
 
-          // Clone materials per-instance so texture/color adjustments never leak between clones
+          // Clone geometry + materials per-instance so bottom-3% trim & color adjustments stay isolated
           root.traverse((obj) => {
             if ((obj as THREE.Mesh).isMesh) {
               const mesh = obj as THREE.Mesh;
               mesh.castShadow = true;
               mesh.receiveShadow = true;
+              if (mesh.geometry) {
+                mesh.geometry = mesh.geometry.clone();
+              }
               if (Array.isArray(mesh.material)) {
                 mesh.material = mesh.material.map((m) => m.clone());
               } else if (mesh.material) {
@@ -60,25 +66,24 @@ export const GlbModel3D: React.FC<GlbModel3DProps> = ({
             }
           });
 
-          // Measure raw bounding box
-          const box = new THREE.Box3().setFromObject(root);
-          const size = new THREE.Vector3();
-          const center = new THREE.Vector3();
-          box.getSize(size);
-          box.getCenter(center);
+          // Cut bottom 3% (making it 0%), detect tight mesh triangle bounds, & stretch tightly to fit size box!
+          const { tightBox, tightSize, tightCenter } = autoTrimBottomAndMeasure(
+            root,
+            autoTrimBottom ? 0.03 : 0
+          );
 
-          const rawW = Math.max(0.001, size.x);
-          const rawH = Math.max(0.001, size.y);
-          const rawD = Math.max(0.001, size.z);
+          const rawW = Math.max(0.001, tightSize.x);
+          const rawH = Math.max(0.001, tightSize.y);
+          const rawD = Math.max(0.001, tightSize.z);
 
-          // Scale accurately to the real-world product dimensions while preserving natural proportions
+          // Stretch mesh tightly to fit the real-world target size box
           const sx = targetDimensions.width / rawW;
           const sy = targetDimensions.height / rawH;
           const sz = targetDimensions.depth / rawD;
 
           // Wrap in a normalized parent group so center-bottom sits cleanly at (0, 0, 0)
           const wrapper = new THREE.Group();
-          root.position.set(-center.x, -box.min.y, -center.z);
+          root.position.set(-tightCenter.x, -tightBox.min.y, -tightCenter.z);
           wrapper.add(root);
           wrapper.scale.set(sx, sy, sz);
 
@@ -100,7 +105,7 @@ export const GlbModel3D: React.FC<GlbModel3DProps> = ({
     return () => {
       active = false;
     };
-  }, [url, targetDimensions.width, targetDimensions.depth, targetDimensions.height]);
+  }, [url, autoTrimBottom, targetDimensions.width, targetDimensions.depth, targetDimensions.height]);
 
   // Live non-destructive texture & lighting adjustments
   useEffect(() => {

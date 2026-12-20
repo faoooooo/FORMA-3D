@@ -17,13 +17,15 @@ import { fetchImageAsBase64 } from './scraper.js';
 import {
   deleteUserProject,
   getAuthStorageMode,
+  getUserHouses,
   getUserProjects,
   loginUser,
   registerUser,
+  saveUserHouses,
   saveUserProjects,
   verifyLiveUserToken,
 } from './authStore.js';
-import type { Project } from '../shared/types.js';
+import type { House, Project } from '../shared/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -185,6 +187,41 @@ app.delete('/api/projects/:id', async (req, res) => {
   } catch (err) {
     console.error('Error in DELETE /api/projects/:id:', err);
     res.status(500).json({ ok: false, error: 'Failed to delete project.' });
+  }
+});
+
+app.get('/api/houses', async (req, res) => {
+  const user = await getSessionUser(req);
+  if (!user) {
+    res.status(401).json({ ok: false, error: 'Authentication required.' });
+    return;
+  }
+  try {
+    const houses = await getUserHouses(user.id);
+    res.json({ ok: true, houses, storageMode: getAuthStorageMode() });
+  } catch (err) {
+    console.error('Error in GET /api/houses:', err);
+    res.status(500).json({ ok: false, error: 'Failed to load account houses.' });
+  }
+});
+
+app.put('/api/houses', async (req, res) => {
+  const user = await getSessionUser(req);
+  if (!user) {
+    res.status(401).json({ ok: false, error: 'Authentication required.' });
+    return;
+  }
+  try {
+    const incoming = req.body?.houses;
+    if (!Array.isArray(incoming)) {
+      res.status(400).json({ ok: false, error: 'Expected houses array.' });
+      return;
+    }
+    await saveUserHouses(user.id, incoming as House[]);
+    res.json({ ok: true, count: incoming.length, storageMode: getAuthStorageMode() });
+  } catch (err) {
+    console.error('Error in PUT /api/houses:', err);
+    res.status(500).json({ ok: false, error: 'Failed to save account houses.' });
   }
 });
 

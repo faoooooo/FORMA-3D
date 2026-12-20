@@ -1,41 +1,49 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { AuthUser, Project } from '../shared/types';
+import type { AuthUser, House, Project } from '../shared/types';
 import {
+  createHouse,
   createSampleProject,
+  loadHouses,
   loadProjects,
   loadTheme,
   loadUserApiKey,
+  saveHouses,
   saveProjects,
   saveTheme,
 } from './lib/storage';
 import { checkApiHealth } from './lib/api';
 import {
   apiAuthStatus,
+  apiFetchAccountHouses,
   apiFetchAccountProjects,
   apiGetMe,
   apiLogout,
+  apiSaveAccountHouses,
   apiSaveAccountProjects,
   clearAuthSession,
   loadAuthToken,
   loadCachedUser,
+  loadUserLocalHousesCache,
   loadUserLocalProjectsCache,
   saveAuthSession,
+  saveUserLocalHousesCache,
   saveUserLocalProjectsCache,
   type AuthStorageMode,
 } from './lib/authApi';
 import { Dashboard } from './components/Dashboard';
 import { NewRoomWizard } from './components/wizard/NewRoomWizard';
 import { StudioEditor } from './components/editor/StudioEditor';
+import { HouseEditor } from './components/house/HouseEditor';
 import { SettingsModal } from './components/SettingsModal';
 import { AuthModal } from './components/AuthModal';
 
-function mergeProjectsById(primary: Project[], secondary: Project[]): Project[] {
-  const map = new Map<string, Project>();
-  for (const p of secondary) map.set(p.id, p);
-  for (const p of primary) {
-    const existing = map.get(p.id);
-    if (!existing || new Date(p.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
-      map.set(p.id, p);
+function mergeById<T extends { id: string; updatedAt: string }>(primary: T[], secondary: T[]): T[] {
+  const map = new Map<string, T>();
+  for (const item of secondary) map.set(item.id, item);
+  for (const item of primary) {
+    const existing = map.get(item.id);
+    if (!existing || new Date(item.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
+      map.set(item.id, item);
     }
   }
   return Array.from(map.values()).sort(
@@ -62,7 +70,14 @@ export const App: React.FC = () => {
     if (cached) return loadUserLocalProjectsCache(cached.id);
     return loadProjects();
   });
+  const [houses, setHouses] = useState<House[]>(() => {
+    const cached = loadAuthToken() ? loadCachedUser() : null;
+    if (cached) return loadUserLocalHousesCache(cached.id);
+    return loadHouses();
+  });
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeHouseId, setActiveHouseId] = useState<string | null>(null);
+  const [returnToHouseId, setReturnToHouseId] = useState<string | null>(null);
   const [showNewWizard, setShowNewWizard] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [hasServerKey, setHasServerKey] = useState(false);
@@ -71,6 +86,7 @@ export const App: React.FC = () => {
   // Guard so initial hydrate from server doesn't immediately re-PUT back
   const hydratedAccountRef = useRef<string | null>(null);
   const syncTimerRef = useRef<number | null>(null);
+  const houseSyncTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     checkApiHealth().then((h) => setHasServerKey(h.hasServerKey));
@@ -91,23 +107,36 @@ export const App: React.FC = () => {
         if (token) clearAuthSession();
         setUser(null);
         setProjects(loadProjects());
+        setHouses(loadHouses());
         return;
       }
 
-      const res = await apiFetchAccountProjects(token || undefined);
+      const [res, housesRes] = await Promise.all([
+        apiFetchAccountProjects(token || undefined),
+        apiFetchAccountHouses(token || undefined),
+      ]);
       if (!active) return;
       const serverProjs = res.ok && Array.isArray(res.projects) ? res.projects : [];
       const localCache = loadUserLocalProjectsCache(me.user.id);
       const merged =
         res.storageMode === 'ephemeral'
-          ? mergeProjectsById(serverProjs, localCache)
+          ? mergeById(serverProjs, localCache)
           : serverProjs;
+
+      const serverHouses = housesRes.ok && Array.isArray(housesRes.houses) ? housesRes.houses : [];
+      const localHouseCache = loadUserLocalHousesCache(me.user.id);
+      const mergedHouses =
+        housesRes.storageMode === 'ephemeral'
+          ? mergeById(serverHouses, localHouseCache)
+          : serverHouses;
 
       hydratedAccountRef.current = me.user.id;
       if (me.storageMode) setStorageMode(me.storageMode);
       setUser(me.user);
       setProjects(merged);
+      setHouses(mergedHouses);
       saveUserLocalProjectsCache(me.user.id, merged);
+      saveUserLocalHousesCache(me.user.id, mergedHouses);
       setSyncStatus('saved');
     })();
     return () => {
@@ -148,6 +177,36 @@ export const App: React.FC = () => {
     };
   }, [projects, user]);
 
+  // Persist modular houses (Guest -> localStorage; Signed-In -> local user cache + debounced server PUT)
+  useEffect(() => {
+    if (!user) {
+      saveHouses(houses);
+      return;
+    }
+
+    saveUserLocalHousesCache(user.id, houses);
+    if (hydratedAccountRef.current !== user.id) return;
+
+    setSyncStatus('saving');
+    if (houseSyncTimerRef.current) window.clearTimeout(houseSyncTimerRef.current);
+    houseSyncTimerRef.current = window.setTimeout(async () => {
+      try {
+        const res = await apiSaveAccountHouses(houses);
+        if (res.ok) {
+          setSyncStatus('saved');
+        } else {
+          setSyncStatus('error');
+        }
+      } catch {
+        setSyncStatus('error');
+      }
+    }, 650);
+
+    return () => {
+      if (houseSyncTimerRef.current) window.clearTimeout(houseSyncTimerRef.current);
+    };
+  }, [houses, user]);
+
   const handleAuthSuccess = useCallback(
     async ({
       user: nextUser,
@@ -164,24 +223,40 @@ export const App: React.FC = () => {
       setStorageMode(mode);
       setShowAuthModal(null);
 
-      // Fetch account projects FIRST BEFORE updating user state (prevents race overwriting server projects!)
+      // Fetch account projects & houses FIRST BEFORE updating user state (prevents race overwriting server data!)
       const guestProjs = importGuestProjects ? loadProjects() : [];
-      const fetched = await apiFetchAccountProjects(token);
+      const guestHouses = importGuestProjects ? loadHouses() : [];
+      const [fetched, fetchedHouses] = await Promise.all([
+        apiFetchAccountProjects(token),
+        apiFetchAccountHouses(token),
+      ]);
       const serverProjs = fetched.ok && Array.isArray(fetched.projects) ? fetched.projects : [];
       const localUserCache = loadUserLocalProjectsCache(nextUser.id);
       const base =
-        mode === 'ephemeral' ? mergeProjectsById(serverProjs, localUserCache) : serverProjs;
-      const merged = importGuestProjects ? mergeProjectsById(guestProjs, base) : base;
+        mode === 'ephemeral' ? mergeById(serverProjs, localUserCache) : serverProjs;
+      const merged = importGuestProjects ? mergeById(guestProjs, base) : base;
+
+      const serverHouses =
+        fetchedHouses.ok && Array.isArray(fetchedHouses.houses) ? fetchedHouses.houses : [];
+      const localHouseCache = loadUserLocalHousesCache(nextUser.id);
+      const baseHouses =
+        mode === 'ephemeral' ? mergeById(serverHouses, localHouseCache) : serverHouses;
+      const mergedHouses = importGuestProjects ? mergeById(guestHouses, baseHouses) : baseHouses;
 
       hydratedAccountRef.current = nextUser.id;
       saveUserLocalProjectsCache(nextUser.id, merged);
+      saveUserLocalHousesCache(nextUser.id, mergedHouses);
       setUser(nextUser);
       setProjects(merged);
+      setHouses(mergedHouses);
 
-      if (importGuestProjects && guestProjs.length > 0) {
+      if (importGuestProjects && (guestProjs.length > 0 || guestHouses.length > 0)) {
         setSyncStatus('saving');
         try {
-          await apiSaveAccountProjects(merged, token);
+          await Promise.all([
+            apiSaveAccountProjects(merged, token),
+            apiSaveAccountHouses(mergedHouses, token),
+          ]);
           setSyncStatus('saved');
         } catch {
           setSyncStatus('error');
@@ -197,8 +272,11 @@ export const App: React.FC = () => {
     if (!user) return;
     setSyncStatus('saving');
     try {
-      const res = await apiSaveAccountProjects(projects);
-      if (res.ok) {
+      const [res, houseRes] = await Promise.all([
+        apiSaveAccountProjects(projects),
+        apiSaveAccountHouses(houses),
+      ]);
+      if (res.ok && houseRes.ok) {
         if (res.storageMode) setStorageMode(res.storageMode);
         setSyncStatus('saved');
       } else {
@@ -207,17 +285,21 @@ export const App: React.FC = () => {
     } catch {
       setSyncStatus('error');
     }
-  }, [user, projects]);
+  }, [user, projects, houses]);
 
   const handleSignOut = useCallback(() => {
     if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    if (houseSyncTimerRef.current) window.clearTimeout(houseSyncTimerRef.current);
     clearAuthSession();
     void apiLogout();
     hydratedAccountRef.current = null;
     setUser(null);
     setActiveProjectId(null);
+    setActiveHouseId(null);
+    setReturnToHouseId(null);
     setSyncStatus('idle');
     setProjects(loadProjects());
+    setHouses(loadHouses());
   }, []);
 
   const handleToggleTheme = () => {
@@ -261,7 +343,42 @@ export const App: React.FC = () => {
     setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
   };
 
+  const handleImportProject = (imported: Project) => {
+    setProjects((prev) => [imported, ...prev]);
+    setActiveProjectId(imported.id);
+    setActiveHouseId(null);
+    setReturnToHouseId(null);
+  };
+
+  const handleCreateHouse = () => {
+    const h = createHouse(`House ${houses.length + 1}`, projects);
+    setHouses((prev) => [h, ...prev]);
+    setActiveHouseId(h.id);
+    setActiveProjectId(null);
+    setReturnToHouseId(null);
+  };
+
+  const handleUpdateHouse = (updated: House) => {
+    setHouses((prev) => prev.map((h) => (h.id === updated.id ? updated : h)));
+  };
+
+  const handleDeleteHouse = (id: string) => {
+    setHouses((prev) => prev.filter((h) => h.id !== id));
+    if (activeHouseId === id) setActiveHouseId(null);
+    if (returnToHouseId === id) setReturnToHouseId(null);
+  };
+
+  const handleOpenRoomFromHouse = (projectId: string) => {
+    if (activeHouseId) {
+      setReturnToHouseId(activeHouseId);
+    }
+    setActiveHouseId(null);
+    setActiveProjectId(projectId);
+  };
+
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
+  const activeHouse = houses.find((h) => h.id === activeHouseId) || null;
+  const returnHouse = houses.find((h) => h.id === returnToHouseId) || null;
   const hasAiKey = hasServerKey || hasUserKey;
   const guestProjectCount = user ? 0 : loadProjects().length;
 
@@ -272,14 +389,35 @@ export const App: React.FC = () => {
           project={activeProject}
           theme={theme}
           hasAiKey={hasAiKey}
+          backLabel={returnHouse ? `Back to ${returnHouse.name}` : 'Back to Projects'}
           onUpdateProject={handleUpdateProject}
-          onBack={() => setActiveProjectId(null)}
+          onBack={() => {
+            setActiveProjectId(null);
+            if (returnToHouseId) {
+              setActiveHouseId(returnToHouseId);
+              setReturnToHouseId(null);
+            }
+          }}
           onToggleTheme={handleToggleTheme}
           onOpenSettings={() => setShowSettings(true)}
+        />
+      ) : activeHouse ? (
+        <HouseEditor
+          house={activeHouse}
+          projects={projects}
+          theme={theme}
+          onUpdateHouse={handleUpdateHouse}
+          onOpenRoom={handleOpenRoomFromHouse}
+          onBack={() => {
+            setActiveHouseId(null);
+            setReturnToHouseId(null);
+          }}
+          onToggleTheme={handleToggleTheme}
         />
       ) : (
         <Dashboard
           projects={projects}
+          houses={houses}
           theme={theme}
           hasAiKey={hasAiKey}
           user={user}
@@ -292,9 +430,21 @@ export const App: React.FC = () => {
           onOpenSettings={() => setShowSettings(true)}
           onNewProject={() => setShowNewWizard(true)}
           onLoadSample={handleLoadSample}
-          onOpenProject={(id) => setActiveProjectId(id)}
+          onOpenProject={(id) => {
+            setReturnToHouseId(null);
+            setActiveHouseId(null);
+            setActiveProjectId(id);
+          }}
           onDuplicateProject={handleDuplicateProject}
           onDeleteProject={handleDeleteProject}
+          onImportProject={handleImportProject}
+          onCreateHouse={handleCreateHouse}
+          onOpenHouse={(id) => {
+            setActiveProjectId(null);
+            setReturnToHouseId(null);
+            setActiveHouseId(id);
+          }}
+          onDeleteHouse={handleDeleteHouse}
         />
       )}
 
