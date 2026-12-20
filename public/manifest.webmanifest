@@ -1,0 +1,18 @@
+{
+  "name": "FORMA 3D — AI Interior & Room Studio",
+  "short_name": "FORMA 3D",
+  "description": "Sketch 2D floorplans, customize finishes, and furnish rooms with real 3D .GLB product models.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090a0e",
+  "theme_color": "#090a0e",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

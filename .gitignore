@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.local
+.vercel
+server/data/
+server/models/
+*.log
