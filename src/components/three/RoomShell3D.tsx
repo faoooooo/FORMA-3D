@@ -8,6 +8,9 @@ import {
   createFloorTexture,
   getFloorRoughness,
 } from '../../lib/textures';
+import { createFadingShadowDepthMaterial } from '../../lib/cutawayEffects';
+import { createExteriorSidingPBR } from '../../lib/architecturalPBR';
+import type { HouseExteriorWallStyle } from '../../../shared/types';
 
 export interface WallOpening {
   id: string;
@@ -24,6 +27,19 @@ interface RoomShell3DProps {
   highlightWallIndex?: number | null;
   aoEnabled?: boolean;
   aoIntensity?: number;
+  extraOpeningsByWall?: Record<number, WallOpening[]>;
+  suppressedSpansByWall?: Record<number, Array<{ uMin: number; uMax: number }>>;
+  sharedWallIndices?: Record<number, true>;
+  thicknessOverrideByWall?: Record<number, number>;
+  exteriorSiding?: HouseExteriorWallStyle;
+  exteriorFaceStyles?: Record<string, HouseExteriorWallStyle>;
+  selectedExteriorFace?: 'N' | 'S' | 'E' | 'W' | null;
+  roomRotationY?: number;
+  trimColor?: string;
+  onExteriorFaceClick?: (cardinal: 'N' | 'S' | 'E' | 'W') => void;
+  ceilingAsSolidFloor?: boolean;
+  wallFadeMapRef?: React.MutableRefObject<Record<number, number>>;
+  onHiddenWallsChange?: (wallIndex: number, hidden: boolean) => void;
   onWallClick?: (wallIndex: number, point: THREE.Vector3, segment: WallSegment) => void;
   onFloorClick?: (point: THREE.Vector3) => void;
 }
@@ -52,9 +68,10 @@ function findOpeningsForWall(
   seg: WallSegment,
   items: RoomItem[],
   wallHeight: number,
-  wallThickness: number
+  wallThickness: number,
+  extraOpenings: WallOpening[] = []
 ): WallOpening[] {
-  const openings: WallOpening[] = [];
+  const openings: WallOpening[] = [...extraOpenings];
   const dx = seg.end.x - seg.start.x;
   const dz = seg.end.y - seg.start.y;
   const len = Math.max(0.001, seg.length);
@@ -143,6 +160,8 @@ interface WallMeshProps {
   segment: WallSegment;
   wallHeight: number;
   wallThickness: number;
+  innerThickness: number;
+  suppressSolidCore: boolean;
   color: string;
   openings: WallOpening[];
   baseWallpaperTexture: THREE.Texture | null;
@@ -153,6 +172,15 @@ interface WallMeshProps {
   aoEnabled: boolean;
   aoIntensity: number;
   showCeiling: boolean;
+  floorTexture: THREE.Texture;
+  floorRoughness: number;
+  isSharedInteriorWall?: boolean;
+  exteriorStyle?: HouseExteriorWallStyle;
+  exteriorCardinal?: 'N' | 'S' | 'E' | 'W';
+  isExteriorSelected?: boolean;
+  onExteriorFaceClick?: (cardinal: 'N' | 'S' | 'E' | 'W') => void;
+  wallFadeMapRef?: React.MutableRefObject<Record<number, number>>;
+  onHiddenWallsChange?: (wallIndex: number, hidden: boolean) => void;
   onWallClick?: (wallIndex: number, point: THREE.Vector3, segment: WallSegment) => void;
 }
 
@@ -160,6 +188,8 @@ const WallMesh: React.FC<WallMeshProps> = ({
   segment,
   wallHeight,
   wallThickness,
+  innerThickness,
+  suppressSolidCore,
   color,
   openings,
   baseWallpaperTexture,
@@ -170,13 +200,43 @@ const WallMesh: React.FC<WallMeshProps> = ({
   aoEnabled,
   aoIntensity,
   showCeiling,
+  floorTexture,
+  floorRoughness,
+  isSharedInteriorWall = false,
+  exteriorStyle,
+  exteriorCardinal,
+  isExteriorSelected = false,
+  onExteriorFaceClick,
+  wallFadeMapRef,
+  onHiddenWallsChange,
   onWallClick,
 }) => {
+  const exteriorPBR = useMemo(() => {
+    if (!exteriorStyle) return null;
+    return createExteriorSidingPBR(exteriorStyle.style, exteriorStyle.color);
+  }, [exteriorStyle?.style, exteriorStyle?.color]);
+  useEffect(() => () => exteriorPBR?.dispose(), [exteriorPBR]);
   const aoTex = useMemo(() => getAoGradientTexture(), []);
   const groupRef = useRef<THREE.Group>(null);
+  const solidGroupRef = useRef<THREE.Group>(null);
+  const solidWallMeshRef = useRef<THREE.Mesh>(null);
+  const curbMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const wallMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const wallpaperMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const baseboardsGroupRef = useRef<THREE.Group>(null);
+  const aoGroupRef = useRef<THREE.Group>(null);
+  const shadowHandle = useMemo(() => createFadingShadowDepthMaterial(), []);
   const { camera } = useThree();
-  const [hiddenByCutaway, setHiddenByCutaway] = useState(false);
+  const fadeRef = useRef(1); // 1 = full visible wall, 0 = cut away
   const hiddenRef = useRef(false);
+  const onHiddenRef = useRef(onHiddenWallsChange);
+  onHiddenRef.current = onHiddenWallsChange;
+
+  useEffect(() => {
+    return () => {
+      shadowHandle.dispose();
+    };
+  }, [shadowHandle]);
 
   const wallWallpaperTex = useMemo(() => {
     if (!applyWallpaper || !baseWallpaperTexture || !wallpaper) return null;
@@ -228,31 +288,127 @@ const WallMesh: React.FC<WallMeshProps> = ({
     return { localForwardZ: dotZ >= 0 ? 1 : -1, flipU: dotX < 0 };
   }, [segment.angle, segment.normalX, segment.normalZ, segment.start, segment.end, segment.length]);
 
-  useFrame(() => {
-    if (!cutawayWalls) {
-      if (hiddenRef.current) {
-        hiddenRef.current = false;
-        setHiddenByCutaway(false);
-      }
-      return;
+  // Apply smooth opacity + fading Bayer-dithered shadow across ALL wall layers (zero React re-renders)
+  const applyFade = (alpha: number) => {
+    const clamped = Math.max(0, Math.min(1, alpha));
+    const isFading = clamped < 0.992;
+    const isFullyGone = clamped < 0.015;
+
+    if (wallFadeMapRef) {
+      wallFadeMapRef.current[segment.index] = clamped;
     }
-    const toCamX = camera.position.x - segment.midX;
-    const toCamZ = camera.position.z - segment.midZ;
-    const dot = toCamX * segment.normalX + toCamZ * segment.normalZ;
-    const shouldHide = dot < -0.25;
+
+    if (solidGroupRef.current) {
+      solidGroupRef.current.visible = !isFullyGone;
+    }
+
+    // Drive smooth shadow fading directly on the wall's custom depth material
+    shadowHandle.setAlpha(clamped);
+    if (solidWallMeshRef.current) {
+      solidWallMeshRef.current.castShadow = !isFullyGone;
+      solidWallMeshRef.current.customDepthMaterial = isFading ? shadowHandle.material : undefined;
+    }
+
+    const syncStd = (mat: THREE.MeshStandardMaterial | null, baseOpacity = 1) => {
+      if (!mat) return;
+      const nextOpacity = baseOpacity * clamped;
+      const needTrans = isFading;
+      if (mat.transparent !== needTrans) {
+        mat.transparent = needTrans;
+        mat.needsUpdate = true;
+      }
+      mat.opacity = nextOpacity;
+      mat.depthWrite = !isFading;
+    };
+
+    syncStd(wallMatRef.current, 1);
+    syncStd(wallpaperMatRef.current, 1);
+
+    if (baseboardsGroupRef.current) {
+      baseboardsGroupRef.current.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh && mesh.material instanceof THREE.MeshStandardMaterial) {
+          syncStd(mesh.material, 1);
+        }
+      });
+    }
+
+    // Fade floor-wall & ceiling-wall AO crevice shading smoothly alongside the wall
+    if (aoGroupRef.current) {
+      aoGroupRef.current.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh && mesh.material instanceof THREE.MeshBasicMaterial) {
+          const baseOp =
+            typeof mesh.userData.__aoBaseOpacity === 'number'
+              ? mesh.userData.__aoBaseOpacity
+              : mesh.material.opacity;
+          mesh.userData.__aoBaseOpacity = baseOp;
+          mesh.material.opacity = baseOp * clamped;
+        }
+      });
+    }
+
+    if (curbMatRef.current) {
+      const curbAlpha = (1 - clamped) * 0.34;
+      curbMatRef.current.opacity = curbAlpha;
+      curbMatRef.current.visible = curbAlpha > 0.015;
+    }
+  };
+
+  useFrame((_state, delta) => {
+    let shouldHide = false;
+    if (cutawayWalls) {
+      const toCamX = camera.position.x - segment.midX;
+      const toCamZ = camera.position.z - segment.midZ;
+      const dist = Math.hypot(toCamX, toCamZ) || 1;
+      // Normalized dot against inward wall normal: switches RIGHT at parallel!
+      const ndot = (toCamX * segment.normalX + toCamZ * segment.normalZ) / dist;
+      shouldHide = ndot < 0;
+    }
+
     if (shouldHide !== hiddenRef.current) {
       hiddenRef.current = shouldHide;
-      setHiddenByCutaway(shouldHide);
+      onHiddenRef.current?.(segment.index, shouldHide);
+    }
+
+    const target = shouldHide ? 0 : 1;
+    const prev = fadeRef.current;
+    if (Math.abs(target - prev) > 0.004) {
+      // Asymmetric fade: brisk smooth fade-OUT (9.0 = 1.5x faster), crisp fast fade-IN (24.0)!
+      const rate = target < prev ? 9.0 : 24.0;
+      const t = 1 - Math.exp(-rate * Math.min(delta, 0.05));
+      const next = prev + (target - prev) * t;
+      fadeRef.current = Math.abs(target - next) < 0.008 ? target : next;
+      applyFade(fadeRef.current);
+    } else if (prev !== target) {
+      fadeRef.current = target;
+      applyFade(target);
     }
   });
 
-  const wallLen = segment.length + wallThickness * 0.45;
+  // Reset hidden state & fade map entry cleanly when component unmounts
+  useEffect(() => {
+    if (wallFadeMapRef) wallFadeMapRef.current[segment.index] = 1;
+    return () => {
+      if (wallFadeMapRef) wallFadeMapRef.current[segment.index] = 1;
+      if (hiddenRef.current) {
+        hiddenRef.current = false;
+        onHiddenRef.current?.(segment.index, false);
+      }
+    };
+  }, [segment.index, wallFadeMapRef]);
+
+  // Exterior walls extend 1× innerThickness past each corner so adjacent rooms fuse seamlessly across shared walls
+  // with ZERO strip showing through; shared interior walls stop inside the outer siding plane so their ends never poke out.
+  const wallLen = isSharedInteriorWall
+    ? segment.length + innerThickness * 0.9
+    : segment.length + innerThickness * 2.02;
   const openingsKey = openings
     .map((o) => `${o.uMin.toFixed(2)},${o.uMax.toFixed(2)},${o.yMin.toFixed(2)},${o.yMax.toFixed(2)}`)
     .join('|');
 
   // Build real extruded structural wall geometry WITH true rectangular holes punched for doors & windows!
-  const { wallExtrudeGeo, wallpaperShapeGeo } = useMemo(() => {
+  const { wallExtrudeGeo, wallpaperShapeGeo, exteriorShapeGeo } = useMemo(() => {
     const solidShape = buildWallShapeWithHoles(wallLen, wallHeight, segment.length, openings, flipU);
     const ext = new THREE.ExtrudeGeometry(solidShape, {
       depth: wallThickness,
@@ -277,15 +433,26 @@ const WallMesh: React.FC<WallMeshProps> = ({
     }
     uv.needsUpdate = true;
 
-    return { wallExtrudeGeo: ext, wallpaperShapeGeo: wpGeo };
+    // Build extended exterior siding plane geometry spanning past corners with metric UVs so rooms align seamlessly!
+    const extShape = buildWallShapeWithHoles(wallLen, wallHeight, segment.length, openings, flipU);
+    const extPlane = new THREE.ShapeGeometry(extShape);
+    const ePos = extPlane.attributes.position;
+    const eUv = extPlane.attributes.uv;
+    for (let i = 0; i < ePos.count; i++) {
+      eUv.setXY(i, (ePos.getX(i) + wallLen / 2) / 2.2, ePos.getY(i) / 2.2);
+    }
+    eUv.needsUpdate = true;
+
+    return { wallExtrudeGeo: ext, wallpaperShapeGeo: wpGeo, exteriorShapeGeo: extPlane };
   }, [wallLen, wallHeight, segment.length, wallThickness, openingsKey, flipU, localForwardZ]);
 
   useEffect(() => {
     return () => {
       wallExtrudeGeo.dispose();
       wallpaperShapeGeo.dispose();
+      exteriorShapeGeo.dispose();
     };
-  }, [wallExtrudeGeo, wallpaperShapeGeo]);
+  }, [wallExtrudeGeo, wallpaperShapeGeo, exteriorShapeGeo]);
 
   // Split interior baseboard cleanly around door openings so no baseboard cuts across doorways!
   const baseboardRuns = useMemo(() => {
@@ -318,102 +485,209 @@ const WallMesh: React.FC<WallMeshProps> = ({
       rotation={[0, segment.angle, 0]}
       userData={{ isRoomWall: true, wallIndex: segment.index }}
     >
-      {/* Solid structural wall body (with real physical door/window cutouts when not cut away!) */}
-      {hiddenByCutaway ? (
-        <mesh position={[0, 0.08, 0]} receiveShadow>
-          <boxGeometry args={[wallLen, 0.16, wallThickness]} />
-          <meshStandardMaterial color="#475569" roughness={0.86} transparent opacity={0.45} />
-        </mesh>
-      ) : (
-        <mesh
-          geometry={wallExtrudeGeo}
-          castShadow
-          receiveShadow
-          userData={{ isRoomWall: true, wallIndex: segment.index }}
-          onClick={(e) => {
-            if (!onWallClick) return;
-            e.stopPropagation();
-            onWallClick(segment.index, e.point.clone(), segment);
-          }}
-        >
-          <meshStandardMaterial
-            color={highlighted ? '#818cf8' : color}
-            roughness={0.86}
-            metalness={0.02}
-          />
-        </mesh>
-      )}
+      {/* Subtle low architectural floor curb visible only while this wall is cut away */}
+      <mesh position={[0, 0.045, 0]} receiveShadow>
+        <boxGeometry args={[wallLen, 0.09, wallThickness]} />
+        <meshStandardMaterial
+          ref={curbMatRef}
+          color="#475569"
+          roughness={0.86}
+          transparent
+          opacity={0}
+          depthWrite={false}
+          visible={false}
+        />
+      </mesh>
 
-      {/* Interior wallpaper plane (respects real door/window cutouts & exact per-wall UVs!) */}
-      {!hiddenByCutaway && wallWallpaperTex && (
-        <mesh
-          geometry={wallpaperShapeGeo}
-          position={[0, 0, localForwardZ * (wallThickness / 2 + 0.0025)]}
-          rotation={[0, localForwardZ === 1 ? 0 : Math.PI, 0]}
-          receiveShadow
-          userData={{ isRoomWall: true, wallIndex: segment.index }}
-          onClick={(e) => {
-            if (!onWallClick) return;
-            e.stopPropagation();
-            onWallClick(segment.index, e.point.clone(), segment);
-          }}
-        >
-          <meshStandardMaterial
-            map={wallWallpaperTex}
-            roughness={0.82}
-            metalness={0.02}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
-      )}
-
-      {/* Architectural Baseboard split cleanly around doorway cutouts */}
-      {!hiddenByCutaway &&
-        baseboardRuns.map((run, idx) => (
+      <group ref={solidGroupRef}>
+        {/* Solid structural wall body (skipped when suppressed as secondary face of a merged shared wall) */}
+        {!suppressSolidCore && (
           <mesh
-            key={`bb-${idx}`}
-            position={[run.centerX, 0.048, localForwardZ * (wallThickness / 2 + 0.008)]}
+            ref={solidWallMeshRef}
+            geometry={wallExtrudeGeo}
+            castShadow
             receiveShadow
+            userData={{ isRoomWall: true, wallIndex: segment.index }}
+            onClick={(e) => {
+              if (!onWallClick) return;
+              e.stopPropagation();
+              onWallClick(segment.index, e.point.clone(), segment);
+            }}
           >
-            <boxGeometry args={[run.length, 0.096, 0.016]} />
-            <meshStandardMaterial color="#f0ede8" roughness={0.55} />
+            <meshStandardMaterial
+              ref={wallMatRef}
+              color={highlighted ? '#818cf8' : color}
+              roughness={0.86}
+              metalness={0.02}
+            />
           </mesh>
-        ))}
+        )}
 
-      {/* Architectural Ambient Occlusion (Floor-Wall & Ceiling-Wall Crevice Shading) */}
-      {!hiddenByCutaway && aoEnabled && aoIntensity > 0.02 && (
-        <>
+        {/* When secondary core is suppressed in a merged shared wall, keep this room's painted interior face! */}
+        {suppressSolidCore && !wallWallpaperTex && (
+          <mesh
+            geometry={wallpaperShapeGeo}
+            position={[0, 0, localForwardZ * (wallThickness / 2 + 0.003)]}
+            rotation={[0, localForwardZ === 1 ? 0 : Math.PI, 0]}
+            receiveShadow
+            userData={{ isRoomWall: true, wallIndex: segment.index }}
+            onClick={(e) => {
+              if (!onWallClick) return;
+              e.stopPropagation();
+              onWallClick(segment.index, e.point.clone(), segment);
+            }}
+          >
+            <meshStandardMaterial
+              ref={wallMatRef}
+              color={highlighted ? '#818cf8' : color}
+              roughness={0.86}
+              metalness={0.02}
+              side={THREE.DoubleSide}
+            />
+          </mesh>
+        )}
+
+        {/* Interior wallpaper plane (respects real door/window cutouts & exact per-wall UVs!) */}
+        {wallWallpaperTex && (
+          <mesh
+            geometry={wallpaperShapeGeo}
+            position={[0, 0, localForwardZ * (wallThickness / 2 + 0.0035)]}
+            rotation={[0, localForwardZ === 1 ? 0 : Math.PI, 0]}
+            receiveShadow
+            userData={{ isRoomWall: true, wallIndex: segment.index }}
+            onClick={(e) => {
+              if (!onWallClick) return;
+              e.stopPropagation();
+              onWallClick(segment.index, e.point.clone(), segment);
+            }}
+          >
+            <meshStandardMaterial
+              ref={wallpaperMatRef}
+              map={wallWallpaperTex}
+              roughness={0.82}
+              metalness={0.02}
+              side={THREE.DoubleSide}
+            />
+          </mesh>
+        )}
+
+        {/* Exterior siding plane — strictly OUTWARD-FACING (FrontSide) with realistic PBR bump & roughness!
+            Selected wall uses a crisp perimeter outline frame instead of tinting the whole wall color. */}
+        {!suppressSolidCore && !isSharedInteriorWall && (exteriorStyle || onExteriorFaceClick) && (
+          <group
+            position={[0, 0, -localForwardZ * (wallThickness / 2 + 0.005)]}
+            rotation={[0, localForwardZ === 1 ? Math.PI : 0, 0]}
+          >
+            <mesh
+              geometry={exteriorShapeGeo}
+              receiveShadow
+              onClick={(e) => {
+                if (onExteriorFaceClick && exteriorCardinal) {
+                  e.stopPropagation();
+                  onExteriorFaceClick(exteriorCardinal);
+                }
+              }}
+            >
+              <meshStandardMaterial
+                color={exteriorPBR ? '#ffffff' : color}
+                map={exteriorPBR?.map}
+                bumpMap={exteriorPBR?.bumpMap}
+                bumpScale={
+                  exteriorStyle?.style === 'stone'
+                    ? 0.065
+                    : exteriorStyle?.style === 'brick'
+                      ? 0.055
+                      : exteriorStyle?.style === 'clapboard'
+                        ? 0.045
+                        : exteriorStyle?.style === 'modern_panel'
+                          ? 0.03
+                          : 0.018
+                }
+                roughnessMap={exteriorPBR?.roughnessMap}
+                roughness={exteriorStyle?.style === 'modern_panel' ? 0.55 : 0.9}
+                metalness={exteriorStyle?.style === 'modern_panel' ? 0.28 : 0.02}
+                transparent={!exteriorStyle}
+                opacity={!exteriorStyle ? 0.01 : 1}
+                side={THREE.FrontSide}
+              />
+            </mesh>
+            {isExteriorSelected && (
+              <lineSegments position={[0, wallHeight / 2, 0.016]}>
+                <edgesGeometry args={[new THREE.PlaneGeometry(wallLen + 0.01, wallHeight + 0.01)]} />
+                <lineBasicMaterial color="#6366f1" />
+              </lineSegments>
+            )}
+          </group>
+        )}
+
+        {/* Architectural Baseboard split cleanly around doorway cutouts */}
+        <group ref={baseboardsGroupRef}>
           {baseboardRuns.map((run, idx) => (
             <mesh
-              key={`ao-b-${idx}`}
-              position={[run.centerX, 0.24, localForwardZ * (wallThickness / 2 + 0.004)]}
-              rotation={[0, localForwardZ === 1 ? 0 : Math.PI, 0]}
+              key={`bb-${idx}`}
+              position={[run.centerX, 0.048, localForwardZ * (wallThickness / 2 + 0.008)]}
+              receiveShadow
             >
-              <planeGeometry args={[run.length, 0.42]} />
-              <meshBasicMaterial
-                map={aoTex}
-                transparent
-                opacity={Math.min(0.85, aoIntensity * 0.48)}
-                depthWrite={false}
-              />
+              <boxGeometry args={[run.length, 0.096, 0.016]} />
+              <meshStandardMaterial color="#f0ede8" roughness={0.55} />
             </mesh>
           ))}
-          {showCeiling && (
-            <mesh
-              position={[0, wallHeight - 0.16, localForwardZ * (wallThickness / 2 + 0.004)]}
-              rotation={[0, localForwardZ === 1 ? 0 : Math.PI, Math.PI]}
-            >
-              <planeGeometry args={[segment.length, 0.32]} />
-              <meshBasicMaterial
-                map={aoTex}
-                transparent
-                opacity={Math.min(0.75, aoIntensity * 0.38)}
-                depthWrite={false}
-              />
-            </mesh>
-          )}
-        </>
-      )}
+        </group>
+
+        {/* Seamless matching room floor running straight through every doorway's wall-thickness opening! */}
+        {openings
+          .filter((o) => o.yMin < 0.08)
+          .map((o, oi) => {
+            const x0 = flipU ? segment.length / 2 - o.uMax : -segment.length / 2 + o.uMin;
+            const x1 = flipU ? segment.length / 2 - o.uMin : -segment.length / 2 + o.uMax;
+            const dw = Math.max(0.1, x1 - x0);
+            return (
+              <mesh
+                key={`door-fl-${o.id}-${oi}`}
+                position={[(x0 + x1) / 2, 0.004, 0]}
+                receiveShadow
+              >
+                <boxGeometry args={[dw + 0.04, 0.008, wallThickness + 0.06]} />
+                <meshStandardMaterial map={floorTexture} roughness={floorRoughness} />
+              </mesh>
+            );
+          })}
+
+        {/* Architectural Ambient Occlusion (Floor-Wall & Ceiling-Wall Crevice Shading) */}
+        {aoEnabled && aoIntensity > 0.02 && (
+          <group ref={aoGroupRef}>
+            {baseboardRuns.map((run, idx) => (
+              <mesh
+                key={`ao-b-${idx}`}
+                position={[run.centerX, 0.24, localForwardZ * (wallThickness / 2 + 0.004)]}
+                rotation={[0, localForwardZ === 1 ? 0 : Math.PI, 0]}
+              >
+                <planeGeometry args={[run.length, 0.42]} />
+                <meshBasicMaterial
+                  map={aoTex}
+                  transparent
+                  opacity={Math.min(0.85, aoIntensity * 0.48)}
+                  depthWrite={false}
+                />
+              </mesh>
+            ))}
+            {showCeiling && (
+              <mesh
+                position={[0, wallHeight - 0.16, localForwardZ * (wallThickness / 2 + 0.004)]}
+                rotation={[0, localForwardZ === 1 ? 0 : Math.PI, Math.PI]}
+              >
+                <planeGeometry args={[segment.length, 0.32]} />
+                <meshBasicMaterial
+                  map={aoTex}
+                  transparent
+                  opacity={Math.min(0.75, aoIntensity * 0.38)}
+                  depthWrite={false}
+                />
+              </mesh>
+            )}
+          </group>
+        )}
+      </group>
     </group>
   );
 };
@@ -425,6 +699,19 @@ export const RoomShell3D: React.FC<RoomShell3DProps> = ({
   highlightWallIndex = null,
   aoEnabled = true,
   aoIntensity = 0.75,
+  extraOpeningsByWall,
+  suppressedSpansByWall,
+  sharedWallIndices,
+  thicknessOverrideByWall,
+  exteriorSiding,
+  exteriorFaceStyles,
+  selectedExteriorFace = null,
+  roomRotationY = 0,
+  trimColor,
+  onExteriorFaceClick,
+  ceilingAsSolidFloor = false,
+  wallFadeMapRef,
+  onHiddenWallsChange,
   onWallClick,
   onFloorClick,
 }) => {
@@ -540,20 +827,72 @@ export const RoomShell3D: React.FC<RoomShell3DProps> = ({
         </mesh>
       )}
 
-      {/* Ceiling Slab */}
-      {ceilingGeo && room.showCeiling && (
+      {/* Ceiling Slab (renders DoubleSide solid floor surface from above when editing an upper House floor!) */}
+      {ceilingGeo && (room.showCeiling || ceilingAsSolidFloor) && (
         <mesh
           geometry={ceilingGeo}
           rotation={[Math.PI / 2, 0, 0]}
           position={[0, room.wallHeight, 0]}
+          receiveShadow={ceilingAsSolidFloor}
         >
           <meshStandardMaterial
             color={room.ceilingColor}
             roughness={0.92}
-            side={THREE.FrontSide}
+            side={ceilingAsSolidFloor ? THREE.DoubleSide : THREE.FrontSide}
           />
         </mesh>
       )}
+
+      {/* Corner Filler Posts — match room interior color inside, plus crisp exterior trim cap strictly on outer corners! */}
+      {!cutawayWalls &&
+        room.points.map((pt, idx) => {
+          const prevSeg = segments[(idx - 1 + segments.length) % segments.length];
+          const currSeg = segments[idx];
+          if (!prevSeg || !currSeg) return null;
+          const prevShared = Boolean(sharedWallIndices?.[prevSeg.index]);
+          const currShared = Boolean(sharedWallIndices?.[currSeg.index]);
+          // Sum inward normals: for a 90° corner this is (1,1), so subtracting wallThickness/2 lands dead-center inside the corner!
+          const sumNx = prevSeg.normalX + currSeg.normalX;
+          const sumNz = prevSeg.normalZ + currSeg.normalZ;
+          if (Math.hypot(sumNx, sumNz) < 0.15) return null;
+          const t = room.wallThickness;
+          const ox = pt.x - sumNx * (t * 0.5);
+          const oz = pt.y - sumNz * (t * 0.5);
+          const interiorFillColor = room.wallColor;
+          const isOuterCorner = !prevShared && !currShared;
+          return (
+            <group key={`corner-${idx}`}>
+              <mesh position={[ox, room.wallHeight / 2, oz]} castShadow receiveShadow>
+                <boxGeometry args={[t * 1.02, room.wallHeight, t * 1.02]} />
+                <meshStandardMaterial color={interiorFillColor} roughness={0.86} />
+              </mesh>
+              {/* Crisp exterior corner trim board strictly on true outer corners of the house */}
+              {isOuterCorner && trimColor && (
+                <group
+                  position={[
+                    pt.x - sumNx * (t * 0.92),
+                    room.wallHeight / 2,
+                    pt.y - sumNz * (t * 0.92),
+                  ]}
+                >
+                  <mesh castShadow receiveShadow>
+                    <boxGeometry args={[0.11, room.wallHeight + 0.02, 0.11]} />
+                    <meshStandardMaterial color={trimColor} roughness={0.46} metalness={0.06} />
+                  </mesh>
+                  {/* Subtle top cap & base plinth molding */}
+                  <mesh position={[0, room.wallHeight / 2 - 0.04, 0]}>
+                    <boxGeometry args={[0.13, 0.06, 0.13]} />
+                    <meshStandardMaterial color={trimColor} roughness={0.42} metalness={0.08} />
+                  </mesh>
+                  <mesh position={[0, -room.wallHeight / 2 + 0.08, 0]}>
+                    <boxGeometry args={[0.135, 0.16, 0.135]} />
+                    <meshStandardMaterial color={trimColor} roughness={0.48} metalness={0.06} />
+                  </mesh>
+                </group>
+              )}
+            </group>
+          );
+        })}
 
       {/* Walls with Real Physical Door & Window Cutouts */}
       {segments.map((seg) => {
@@ -564,13 +903,39 @@ export const RoomShell3D: React.FC<RoomShell3DProps> = ({
               (Array.isArray(room.wallpaper.targetWalls) &&
                 room.wallpaper.targetWalls.includes(seg.index)))
         );
-        const openings = findOpeningsForWall(seg, items, room.wallHeight, room.wallThickness);
+        const extraOpenings = extraOpeningsByWall?.[seg.index] || [];
+        const openings = findOpeningsForWall(
+          seg,
+          items,
+          room.wallHeight,
+          room.wallThickness,
+          extraOpenings
+        );
+        const effThickness = thicknessOverrideByWall?.[seg.index] || room.wallThickness;
+        const supSpans = suppressedSpansByWall?.[seg.index];
+        const suppressSolidCore = Boolean(supSpans && supSpans.length > 0);
+        const isSharedInteriorWall = Boolean(sharedWallIndices?.[seg.index]);
+        // Outward normal rotated into TRUE WORLD SPACE ('N' | 'S' | 'E' | 'W') so rotated rooms map accurately!
+        const localOutX = -seg.normalX;
+        const localOutZ = -seg.normalZ;
+        const rc = Math.cos(roomRotationY);
+        const rs = Math.sin(roomRotationY);
+        const outX = localOutX * rc + localOutZ * rs;
+        const outZ = -localOutX * rs + localOutZ * rc;
+        const cardinal: 'N' | 'S' | 'E' | 'W' =
+          Math.abs(outZ) >= Math.abs(outX) ? (outZ < 0 ? 'N' : 'S') : outX > 0 ? 'E' : 'W';
+        const resolvedExterior = !isSharedInteriorWall
+          ? exteriorFaceStyles?.[cardinal] || exteriorSiding
+          : undefined;
         return (
           <WallMesh
             key={seg.index}
             segment={seg}
             wallHeight={room.wallHeight}
-            wallThickness={room.wallThickness}
+            wallThickness={effThickness}
+            innerThickness={room.wallThickness}
+            suppressSolidCore={suppressSolidCore}
+            isSharedInteriorWall={isSharedInteriorWall}
             color={wallColor}
             openings={openings}
             baseWallpaperTexture={wallpaperBaseTex}
@@ -581,6 +946,14 @@ export const RoomShell3D: React.FC<RoomShell3DProps> = ({
             aoEnabled={aoEnabled}
             aoIntensity={aoIntensity}
             showCeiling={room.showCeiling}
+            floorTexture={floorTexture}
+            floorRoughness={floorRoughness}
+            exteriorStyle={resolvedExterior}
+            exteriorCardinal={cardinal}
+            isExteriorSelected={!isSharedInteriorWall && selectedExteriorFace === cardinal}
+            onExteriorFaceClick={isSharedInteriorWall ? undefined : onExteriorFaceClick}
+            wallFadeMapRef={wallFadeMapRef}
+            onHiddenWallsChange={onHiddenWallsChange}
             onWallClick={onWallClick}
           />
         );

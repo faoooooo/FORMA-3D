@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { useFrame } from '@react-three/fiber';
 import { RoundedBox } from '@react-three/drei';
 import type { RoomItem } from '../../../shared/types';
 import { ProceduralModel3D, buildClientFallbackBlueprint } from './ProceduralModel3D';
@@ -11,12 +12,22 @@ import {
   measureSeatHeightFromObject3D,
 } from '../../lib/interactions';
 import { getPartColor } from '../../lib/itemParts';
+import {
+  applyCutawayDotMatrix,
+  applyFadeAlphaToObject,
+  createFadingShadowDepthMaterial,
+} from '../../lib/cutawayEffects';
+import { CatalogEssentialMesh } from './CatalogEssentials3D';
 
 interface ArchitecturalItem3DProps {
   item: RoomItem;
   selected: boolean;
   targeted?: boolean;
   ghost?: boolean;
+  cutawayState?: 'normal' | 'dot_matrix' | 'hidden';
+  anchoredWallIndex?: number | null;
+  wallFadeMapRef?: React.MutableRefObject<Record<number, number>>;
+  sharedDepthOverride?: number;
   onSeatHeightDetected?: (seatHeightM: number) => void;
 }
 
@@ -103,10 +114,7 @@ const DoorCasingAndJamb: React.FC<{
         </group>
       );
     })}
-    <mesh position={[0, 0.006, 0]} receiveShadow>
-      <boxGeometry args={[w - jambT * 1.4, 0.012, wallSpan + 0.02]} />
-      <meshStandardMaterial color={hardwareColor} roughness={0.35} metalness={0.55} />
-    </mesh>
+    {/* Doorway floor stays open so the room's real floor texture & shared threshold flow seamlessly through! */}
   </group>
 );
 
@@ -165,6 +173,33 @@ const DoorMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   const hardwareColor = getPartColor(item, 'hardware', '#c9a55b');
   const glassColor = getPartColor(item, 'glass', '#d8eeff');
   const isOpen = Boolean(item.interactiveState?.isOpen);
+  const slideGroupRef = useRef<THREE.Group>(null);
+  const frenchLeftRef = useRef<THREE.Group>(null);
+  const frenchRightRef = useRef<THREE.Group>(null);
+  const stdHingeRef = useRef<THREE.Group>(null);
+  const animRef = useRef(isOpen ? 1 : 0);
+
+  // Smooth butter-soft hinge swing / horizontal slide animation whenever a door opens or closes!
+  useFrame((_state, delta) => {
+    const target = isOpen ? 1 : 0;
+    const prev = animRef.current;
+    if (Math.abs(target - prev) > 0.002) {
+      const t = 1 - Math.exp(-9.5 * Math.min(delta, 0.05));
+      animRef.current = prev + (target - prev) * t;
+    } else if (prev !== target) {
+      animRef.current = target;
+    }
+    const p = animRef.current;
+    if (item.subtype === 'sliding_door' && slideGroupRef.current) {
+      const paneW = (w - jambT * 2) / 2;
+      slideGroupRef.current.position.x = paneW / 2 - 0.012 - paneW * 0.72 * p;
+    } else if (item.subtype === 'double_door') {
+      if (frenchLeftRef.current) frenchLeftRef.current.rotation.y = 1.25 * p;
+      if (frenchRightRef.current) frenchRightRef.current.rotation.y = -1.25 * p;
+    } else if (stdHingeRef.current) {
+      stdHingeRef.current.rotation.y = 1.32 * p;
+    }
+  });
 
   // 1. SLIDING PATIO GLASS DOOR (Architectural aluminum framing + clear glass + recessed pull bar)
   if (item.subtype === 'sliding_door') {
@@ -172,7 +207,6 @@ const DoorMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
     const paneH = h - jambT * 1.5;
     const stileW = 0.068;
     const railH = 0.078;
-    const slideOffset = isOpen ? paneW * 0.72 : 0;
 
     return (
       <group>
@@ -196,8 +230,9 @@ const DoorMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
         {[-1, 1].map((s, idx) => (
           <group
             key={`sp-${s}`}
+            ref={idx === 1 ? slideGroupRef : undefined}
             position={[
-              s * (paneW / 2 - 0.012) + (idx === 1 ? -slideOffset : 0),
+              s * (paneW / 2 - 0.012),
               0.03 + paneH / 2,
               idx === 0 ? -0.022 : 0.022,
             ]}
@@ -275,8 +310,8 @@ const DoorMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
         {[-1, 1].map((s) => (
           <group
             key={`fr-${s}`}
+            ref={s === -1 ? frenchLeftRef : frenchRightRef}
             position={[s * (w / 2 - jambT), 0.012, 0]}
-            rotation={[0, isOpen ? -s * 1.25 : 0, 0]}
           >
             <group position={[-s * (leafW / 2), 0, 0]}>
               {/* Left & Right vertical stiles */}
@@ -375,7 +410,7 @@ const DoorMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
         hardwareColor={hardwareColor}
       />
       {/* Door slab hinged cleanly on left jamb so it swings open smoothly! */}
-      <group position={[-w / 2 + jambT + 0.004, 0.01, 0]} rotation={[0, isOpen ? 1.32 : 0, 0]}>
+      <group ref={stdHingeRef} position={[-w / 2 + jambT + 0.004, 0.01, 0]}>
         <group position={[leafW / 2, 0, 0]}>
           {/* Core inner recessed backing panel */}
           <mesh position={[0, leafH / 2, 0]} castShadow receiveShadow>
@@ -738,6 +773,16 @@ const TvMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
 const EssentialMesh: React.FC<{ item: RoomItem }> = ({ item }) => {
   const { width: w, height: h, depth: d } = item.dimensions;
 
+  if (
+    item.subtype !== 'rug' &&
+    item.subtype !== 'ceiling_light' &&
+    item.subtype !== 'wall_art' &&
+    item.subtype !== 'mirror' &&
+    item.subtype !== 'partition_wall'
+  ) {
+    return <CatalogEssentialMesh item={item} />;
+  }
+
   if (item.subtype === 'rug') {
     const primary = getPartColor(item, 'primary', item.color);
     const border = getPartColor(item, 'border', item.secondaryColor || item.color);
@@ -843,16 +888,46 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
   selected,
   targeted = false,
   ghost = false,
+  cutawayState = 'normal',
+  anchoredWallIndex = null,
+  wallFadeMapRef,
+  sharedDepthOverride,
   onSeatHeightDetected,
 }) => {
+  const itemRootRef = useRef<THREE.Group>(null);
   const procGroupRef = useRef<THREE.Group>(null);
+  const lastFadeRef = useRef(1);
+  const shadowHandle = useMemo(() => createFadingShadowDepthMaterial(), []);
   const fireTvTex = useFireTvTexture();
   const interaction = useMemo(() => detectItemInteraction(item), [item]);
   const isSeat = useMemo(() => isSeatItem(item), [item]);
+  const isCutawayGhost = cutawayState === 'dot_matrix';
+  const isOpening = item.kind === 'door' || item.kind === 'window';
+
+  useEffect(() => {
+    return () => {
+      shadowHandle.dispose();
+    };
+  }, [shadowHandle]);
+  const effectiveItem = useMemo<RoomItem>(() => {
+    if (!sharedDepthOverride || sharedDepthOverride <= item.dimensions.depth) return item;
+    return {
+      ...item,
+      dimensions: { ...item.dimensions, depth: sharedDepthOverride },
+    };
+  }, [item, sharedDepthOverride]);
   const isProductTvOn =
-    !ghost && item.kind === 'product' && interaction?.kind === 'tv' && Boolean(item.interactiveState?.isOn);
+    !ghost &&
+    !isCutawayGhost &&
+    item.kind === 'product' &&
+    interaction?.kind === 'tv' &&
+    Boolean(item.interactiveState?.isOn);
   const isProductLightOn =
-    !ghost && item.kind === 'product' && interaction?.kind === 'light' && Boolean(item.interactiveState?.isOn);
+    !ghost &&
+    !isCutawayGhost &&
+    item.kind === 'product' &&
+    interaction?.kind === 'light' &&
+    Boolean(item.interactiveState?.isOn);
 
   const fallbackBlueprint = useMemo(() => {
     if (item.kind !== 'product' || item.blueprint) return null;
@@ -889,15 +964,76 @@ export const ArchitecturalItem3D: React.FC<ArchitecturalItem3DProps> = ({
     item.seatHeight,
   ]);
 
-  const { width: w, height: h, depth: d } = item.dimensions;
+  useEffect(() => {
+    if (!itemRootRef.current) return;
+    if (isOpening) return; // Doors/windows sync smoothly via wallFadeMapRef in useFrame!
+    // Wait a tick for async GLB/procedural children to mount before patching dot-matrix translucency
+    const syncGhost = () => {
+      if (!itemRootRef.current) return;
+      applyCutawayDotMatrix(itemRootRef.current, isCutawayGhost, 0.42);
+    };
+    syncGhost();
+    const id = requestAnimationFrame(syncGhost);
+    return () => cancelAnimationFrame(id);
+  }, [isCutawayGhost, isOpening, item.modelUrl, item.blueprint, item.color, item.secondaryColor]);
+
+  // Synchronize BOTH door/window fade AND dot-matrix item shadow fade with their parent wall at 60fps!
+  useFrame(() => {
+    if (!itemRootRef.current) return;
+    const hasAnchoredWall =
+      wallFadeMapRef && anchoredWallIndex !== null && anchoredWallIndex !== undefined;
+    if (!isOpening && !hasAnchoredWall) return;
+
+    const targetAlpha = hasAnchoredWall
+      ? (wallFadeMapRef!.current[anchoredWallIndex!] ?? 1)
+      : cutawayState === 'hidden'
+        ? 0
+        : 1;
+
+    if (Math.abs(targetAlpha - lastFadeRef.current) > 0.002) {
+      lastFadeRef.current = targetAlpha;
+      if (isOpening) {
+        itemRootRef.current.visible = targetAlpha > 0.015;
+        applyFadeAlphaToObject(itemRootRef.current, targetAlpha, shadowHandle);
+      } else {
+        // Non-opening wall-anchored items (TV, mirror, art, sconces):
+        // fade their cast shadow smoothly with the wall, and cast ZERO shadow once faded out!
+        const isFading = targetAlpha < 0.992;
+        shadowHandle.setAlpha(targetAlpha);
+        itemRootRef.current.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          if (isFading) {
+            if (mesh.userData.__dmOrigCastShadow === undefined) {
+              mesh.userData.__dmOrigCastShadow = mesh.castShadow;
+              mesh.userData.__dmOrigDepthMat = mesh.customDepthMaterial || null;
+            }
+            if (mesh.userData.__dmOrigCastShadow) {
+              mesh.castShadow = targetAlpha > 0.02;
+              mesh.customDepthMaterial = shadowHandle.material;
+            }
+          } else if (mesh.userData.__dmOrigCastShadow !== undefined) {
+            mesh.castShadow = Boolean(mesh.userData.__dmOrigCastShadow);
+            mesh.customDepthMaterial = (mesh.userData.__dmOrigDepthMat || undefined) as
+              | THREE.Material
+              | undefined;
+            delete mesh.userData.__dmOrigCastShadow;
+            delete mesh.userData.__dmOrigDepthMat;
+          }
+        });
+      }
+    }
+  });
+
+  const { width: w, height: h, depth: d } = effectiveItem.dimensions;
   const isCeiling = item.mountType === 'ceiling';
 
   return (
-    <group>
-      {item.kind === 'door' && <DoorMesh item={item} />}
-      {item.kind === 'window' && <WindowMesh item={item} />}
-      {item.kind === 'tv' && <TvMesh item={item} />}
-      {item.kind === 'essential' && <EssentialMesh item={item} />}
+    <group ref={itemRootRef}>
+      {effectiveItem.kind === 'door' && <DoorMesh item={effectiveItem} />}
+      {effectiveItem.kind === 'window' && <WindowMesh item={effectiveItem} />}
+      {effectiveItem.kind === 'tv' && <TvMesh item={effectiveItem} />}
+      {effectiveItem.kind === 'essential' && <EssentialMesh item={effectiveItem} />}
       {item.kind === 'product' && item.modelUrl ? (
         <GlbModel3D
           url={item.modelUrl}

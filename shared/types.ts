@@ -224,6 +224,60 @@ export type OutsideEnvironmentPreset =
   | 'coastal_ocean'
   | 'alpine_forest';
 
+export type SceneryGroundType =
+  | 'studio_grid'
+  | 'grass'
+  | 'concrete'
+  | 'gravel'
+  | 'sand'
+  | 'snow'
+  | 'water';
+
+export type ScenerySkyType =
+  | 'studio'
+  | 'daylight'
+  | 'golden_hour'
+  | 'overcast'
+  | 'twilight'
+  | 'night';
+
+export interface SceneryPropsConfig {
+  trees: boolean;
+  hills: boolean;
+  mountains: boolean;
+  city: boolean;
+  clouds: boolean;
+}
+
+export type ScenerySeason = 'spring' | 'summer' | 'fall' | 'winter';
+export type SceneryWeather = 'clear' | 'rain' | 'snow';
+
+export interface SceneryConfig {
+  ground: SceneryGroundType;
+  sky: ScenerySkyType;
+  props: SceneryPropsConfig;
+  timeOfDay: number; // 0..24 hours (e.g. 13.5 = 1:30 PM)
+  season?: ScenerySeason;
+  weather?: SceneryWeather;
+  cloudCoverage?: number; // 0..100%
+}
+
+export const DEFAULT_SCENERY: SceneryConfig = {
+  ground: 'studio_grid',
+  sky: 'studio',
+  props: {
+    trees: false,
+    hills: false,
+    mountains: false,
+    city: false,
+    clouds: false,
+  },
+  timeOfDay: 13.5,
+  season: 'summer',
+  weather: 'clear',
+  cloudCoverage: 45,
+};
+
 export interface SceneSettings {
   fov: number;
   exposure: number;
@@ -236,7 +290,9 @@ export interface SceneSettings {
   aoEnabled: boolean;
   aoIntensity: number; // 0..1.5
   environment: OutsideEnvironmentPreset;
-  playerHeight: number; // meters (default 1.70 ~ 5'7")
+  scenery?: SceneryConfig;
+  timeOfDay?: number; // 0..24
+  playerHeight: number; // meters
   interactKey: string; // default 'e'
 }
 
@@ -252,6 +308,8 @@ export const DEFAULT_SCENE_SETTINGS: SceneSettings = {
   aoEnabled: true,
   aoIntensity: 0.75,
   environment: 'studio',
+  scenery: DEFAULT_SCENERY,
+  timeOfDay: 13.5,
   playerHeight: 1.83, // 6' 0" default standing height
   interactKey: 'e',
 };
@@ -268,6 +326,14 @@ export interface Project {
   palettes: ColorPalette[];
   activePaletteId?: string;
   sceneSettings?: Partial<SceneSettings>;
+  housePlacement?: {
+    houseId: string;
+    offsetX: number;
+    offsetZ: number;
+    baseY: number;
+    rotationY: number;
+  };
+  thumbnailDataUrl?: string; // cached real 3D interior snapshot
 }
 
 export interface HouseRoomInstance {
@@ -277,6 +343,50 @@ export interface HouseRoomInstance {
   offsetX: number; // meters
   offsetZ: number; // meters
   rotationY: number; // radians
+  floorLevel?: number; // 0 = Ground/1F, 1 = 2F, 2 = 3F, ...
+}
+
+export type ExteriorSidingStyle =
+  | 'smooth'
+  | 'clapboard'
+  | 'brick'
+  | 'stone'
+  | 'stucco'
+  | 'modern_panel';
+
+export interface HouseExteriorWallStyle {
+  color: string;
+  style: ExteriorSidingStyle;
+}
+
+export interface HouseRoofConfig {
+  id: string;
+  style: 'gable' | 'hip' | 'flat';
+  floorLevel: number; // attaches above ceilings of this floor
+  roomInstanceIds?: string[]; // specific room instance IDs this roof covers (defaults to all rooms on floorLevel)
+  color: string;
+  trimColor?: string;
+  height?: number;
+  overhang?: number;
+}
+
+export interface HouseOutdoorItem {
+  id: string;
+  subtype:
+    | 'wood_fence'
+    | 'slat_fence'
+    | 'patio_deck'
+    | 'pathway'
+    | 'tree'
+    | 'hedge'
+    | 'pergola'
+    | 'planter_box';
+  name: string;
+  position: [number, number, number];
+  rotationY: number;
+  dimensions: { width: number; depth: number; height: number };
+  color: string;
+  secondaryColor?: string;
 }
 
 export interface House {
@@ -286,7 +396,15 @@ export interface House {
   updatedAt: string;
   unit: 'imperial' | 'metric';
   rooms: HouseRoomInstance[];
+  floorCount?: number; // default 1
+  exteriorSiding?: HouseExteriorWallStyle;
+  exteriorFaceStyles?: Record<string, HouseExteriorWallStyle>; // keyed by side/normal bucket 'N'|'S'|'E'|'W'
+  trimColor?: string; // unified exterior trim, corner trim, floor fascia & roof trim color
+  floorDeckStyles?: Record<number, { floorMaterial: FloorMaterial; floorColor: string }>; // editable solid floor slabs for upper floors (2F+)
+  roofs?: HouseRoofConfig[];
+  outdoorItems?: HouseOutdoorItem[];
   sceneSettings?: Partial<SceneSettings>;
+  thumbnailDataUrl?: string;
 }
 
 export interface AuthUser {

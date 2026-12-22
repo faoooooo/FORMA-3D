@@ -34,6 +34,7 @@ import { Dashboard } from './components/Dashboard';
 import { NewRoomWizard } from './components/wizard/NewRoomWizard';
 import { StudioEditor } from './components/editor/StudioEditor';
 import { HouseEditor } from './components/house/HouseEditor';
+import { NewHouseModal } from './components/house/NewHouseModal';
 import { SettingsModal } from './components/SettingsModal';
 import { AuthModal } from './components/AuthModal';
 
@@ -78,7 +79,17 @@ export const App: React.FC = () => {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [activeHouseId, setActiveHouseId] = useState<string | null>(null);
   const [returnToHouseId, setReturnToHouseId] = useState<string | null>(null);
+  const [returnFromProjectId, setReturnFromProjectId] = useState<string | null>(null);
+  const [returnCameraPose, setReturnCameraPose] = useState<{
+    pos: [number, number, number];
+    target: [number, number, number];
+  } | null>(null);
+  const [transitionVeil, setTransitionVeil] = useState<{
+    url: string;
+    rect: { top: number; left: number; width: number; height: number };
+  } | null>(null);
   const [showNewWizard, setShowNewWizard] = useState(false);
+  const [showNewHouseModal, setShowNewHouseModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [hasServerKey, setHasServerKey] = useState(false);
   const [hasUserKey, setHasUserKey] = useState(() => Boolean(loadUserApiKey()));
@@ -351,15 +362,118 @@ export const App: React.FC = () => {
   };
 
   const handleCreateHouse = () => {
-    const h = createHouse(`House ${houses.length + 1}`, projects);
+    setShowNewHouseModal(true);
+  };
+
+  const handleConfirmNewHouse = ({
+    name,
+    scenery,
+  }: {
+    name: string;
+    scenery: import('../shared/types').SceneryConfig;
+  }) => {
+    const h = createHouse(name, projects);
+    h.sceneSettings = {
+      scenery,
+      timeOfDay: scenery.timeOfDay,
+    };
     setHouses((prev) => [h, ...prev]);
+    setShowNewHouseModal(false);
     setActiveHouseId(h.id);
     setActiveProjectId(null);
     setReturnToHouseId(null);
   };
 
+  const computeHousePlacements = useCallback(
+    (houseData: House, projectList: Project[]) => {
+      const floorH: Record<number, number> = {};
+      for (const r of houseData.rooms) {
+        const fl = r.floorLevel || 0;
+        const p = projectList.find((pr) => pr.id === r.projectId);
+        floorH[fl] = Math.max(floorH[fl] || 0, (p?.room.wallHeight || 2.74) + 0.16);
+      }
+      const map = new Map<
+        string,
+        { houseId: string; offsetX: number; offsetZ: number; baseY: number; rotationY: number }
+      >();
+      for (const r of houseData.rooms) {
+        const fl = r.floorLevel || 0;
+        let baseY = 0;
+        for (let i = 0; i < fl; i++) baseY += floorH[i] || 2.9;
+        map.set(r.projectId, {
+          houseId: houseData.id,
+          offsetX: r.offsetX,
+          offsetZ: r.offsetZ,
+          baseY,
+          rotationY: r.rotationY,
+        });
+      }
+      return map;
+    },
+    []
+  );
+
+  const syncHouseToRoomFiles = useCallback(
+    (houseData: House, includeScenery = true) => {
+      const hs = houseData.sceneSettings;
+      setProjects((prev) => {
+        const placements = computeHousePlacements(houseData, prev);
+        if (placements.size === 0) return prev;
+        let changed = false;
+        const now = new Date().toISOString();
+        const nextList = prev.map((p) => {
+          const hp = placements.get(p.id);
+          if (!hp) return p;
+          const prevHp = p.housePlacement;
+          const hpChanged =
+            !prevHp ||
+            prevHp.houseId !== hp.houseId ||
+            prevHp.offsetX !== hp.offsetX ||
+            prevHp.offsetZ !== hp.offsetZ ||
+            prevHp.baseY !== hp.baseY ||
+            prevHp.rotationY !== hp.rotationY;
+
+          const wantScenery =
+            includeScenery && hs && (Boolean(hs.scenery) || hs.timeOfDay !== undefined);
+          const scChanged =
+            wantScenery &&
+            (JSON.stringify(p.sceneSettings?.scenery || null) !==
+              JSON.stringify(hs!.scenery || null) ||
+              (hs!.timeOfDay !== undefined && p.sceneSettings?.timeOfDay !== hs!.timeOfDay));
+
+          if (!hpChanged && !scChanged) return p;
+          changed = true;
+          return {
+            ...p,
+            housePlacement: hp,
+            ...(wantScenery
+              ? {
+                  sceneSettings: {
+                    ...(p.sceneSettings || {}),
+                    ...(hs!.scenery ? { scenery: hs!.scenery } : {}),
+                    ...(hs!.timeOfDay !== undefined ? { timeOfDay: hs!.timeOfDay } : {}),
+                    ...(hs!.environment ? { environment: hs!.environment } : {}),
+                  },
+                }
+              : {}),
+            updatedAt: now,
+          };
+        });
+        return changed ? nextList : prev;
+      });
+    },
+    [computeHousePlacements]
+  );
+
+  const syncHouseSceneryToRooms = useCallback(
+    (houseData: House) => syncHouseToRoomFiles(houseData, true),
+    [syncHouseToRoomFiles]
+  );
+
   const handleUpdateHouse = (updated: House) => {
-    setHouses((prev) => prev.map((h) => (h.id === updated.id ? updated : h)));
+    setHouses((list) => list.map((h) => (h.id === updated.id ? updated : h)));
+    // Automatically persist BOTH room positions AND house scenery into every room file inside that House!
+    syncHouseToRoomFiles(updated, true);
   };
 
   const handleDeleteHouse = (id: string) => {
@@ -368,7 +482,35 @@ export const App: React.FC = () => {
     if (returnToHouseId === id) setReturnToHouseId(null);
   };
 
-  const handleOpenRoomFromHouse = (projectId: string) => {
+  const beginSeamlessVeil = useCallback(
+    (
+      capture?: {
+        url: string;
+        rect: { top: number; left: number; width: number; height: number };
+      } | null
+    ) => {
+      if (!capture || !capture.url || capture.url.length < 200) return;
+      setTransitionVeil(capture);
+      // Failsafe clear if a canvas ever stalls
+      window.setTimeout(() => {
+        setTransitionVeil((cur) => (cur?.url === capture.url ? null : cur));
+      }, 900);
+    },
+    []
+  );
+
+  const releaseSeamlessVeil = useCallback(() => {
+    setTransitionVeil(null);
+  }, []);
+
+  const handleOpenRoomFromHouse = (
+    projectId: string,
+    captured?: {
+      url: string;
+      rect: { top: number; left: number; width: number; height: number };
+    } | null
+  ) => {
+    if (captured) beginSeamlessVeil(captured);
     if (activeHouseId) {
       setReturnToHouseId(activeHouseId);
     }
@@ -376,9 +518,23 @@ export const App: React.FC = () => {
     setActiveProjectId(projectId);
   };
 
+  // Ensure any room opened from House OR Dashboard persists its linked House's scenery & world position!
+  useEffect(() => {
+    if (!activeProjectId) return;
+    const ownerHouse =
+      (returnToHouseId ? houses.find((h) => h.id === returnToHouseId) : null) ||
+      houses.find((h) => h.rooms.some((r) => r.projectId === activeProjectId));
+    if (!ownerHouse) return;
+    syncHouseToRoomFiles(ownerHouse, true);
+  }, [activeProjectId, returnToHouseId, houses, syncHouseToRoomFiles]);
+
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
   const activeHouse = houses.find((h) => h.id === activeHouseId) || null;
   const returnHouse = houses.find((h) => h.id === returnToHouseId) || null;
+  // ALWAYS resolve a linked House even when the room was opened directly from the Dashboard!
+  const linkedHouseForActiveProject =
+    returnHouse ||
+    (activeProject ? houses.find((h) => h.rooms.some((r) => r.projectId === activeProject.id)) || null : null);
   const hasAiKey = hasServerKey || hasUserKey;
   const guestProjectCount = user ? 0 : loadProjects().length;
 
@@ -390,10 +546,95 @@ export const App: React.FC = () => {
           theme={theme}
           hasAiKey={hasAiKey}
           backLabel={returnHouse ? `Back to ${returnHouse.name}` : 'Back to Projects'}
+          enteredFromHouse={Boolean(returnHouse)}
+          activeHouseId={linkedHouseForActiveProject?.id || null}
+          activeHouseSceneSettings={linkedHouseForActiveProject?.sceneSettings}
+          allHouses={houses}
+          allProjects={projects}
+          onCanvasReady={releaseSeamlessVeil}
+          onPortalJump={(targetProjectId, houseId) => {
+            setReturnToHouseId(houseId);
+            setActiveHouseId(null);
+            setActiveProjectId(targetProjectId);
+          }}
+          holdArrivalGhostFade={Boolean(transitionVeil)}
+          onSelectSceneryHouse={(houseId) => {
+            setReturnToHouseId(houseId);
+            const targetH = houses.find((h) => h.id === houseId);
+            if (targetH) syncHouseSceneryToRooms(targetH);
+          }}
+          onEnterHouse={(houseId, captured, exitPose) => {
+            const exitingId = activeProject.id;
+            const targetH = houses.find((h) => h.id === houseId);
+            if (!targetH) return;
+            if (captured) beginSeamlessVeil(captured);
+            if (exitPose) {
+              const inst = targetH.rooms.find((r) => r.projectId === exitingId);
+              if (inst) {
+                const fl = inst.floorLevel || 0;
+                const floorH: Record<number, number> = {};
+                for (const r of targetH.rooms) {
+                  const rl = r.floorLevel || 0;
+                  const p = projects.find((pr) => pr.id === r.projectId);
+                  floorH[rl] = Math.max(floorH[rl] || 0, (p?.room.wallHeight || 2.74) + 0.16);
+                }
+                let baseY = 0;
+                for (let i = 0; i < fl; i++) baseY += floorH[i] || 2.9;
+                const c = Math.cos(inst.rotationY);
+                const s = Math.sin(inst.rotationY);
+                const toW = (v: [number, number, number]): [number, number, number] => [
+                  inst.offsetX + v[0] * c + v[2] * s,
+                  baseY + v[1],
+                  inst.offsetZ - v[0] * s + v[2] * c,
+                ];
+                setReturnCameraPose({ pos: toW(exitPose.pos), target: toW(exitPose.target) });
+              } else {
+                setReturnCameraPose(null);
+              }
+            } else {
+              setReturnCameraPose(null);
+            }
+            setActiveProjectId(null);
+            setReturnFromProjectId(exitingId);
+            setActiveHouseId(houseId);
+            setReturnToHouseId(null);
+          }}
           onUpdateProject={handleUpdateProject}
-          onBack={() => {
+          onBack={(captured, exitPose) => {
+            const exitingId = activeProject.id;
+            if (returnToHouseId && captured) {
+              beginSeamlessVeil(captured);
+            }
+            if (returnToHouseId && exitPose && returnHouse) {
+              // Convert room-local exit pose into House world coordinates so the camera stays IDENTICAL across the swap!
+              const inst = returnHouse.rooms.find((r) => r.projectId === exitingId);
+              if (inst) {
+                const fl = inst.floorLevel || 0;
+                const floorH: Record<number, number> = {};
+                for (const r of returnHouse.rooms) {
+                  const rl = r.floorLevel || 0;
+                  const p = projects.find((pr) => pr.id === r.projectId);
+                  floorH[rl] = Math.max(floorH[rl] || 0, (p?.room.wallHeight || 2.74) + 0.16);
+                }
+                let baseY = 0;
+                for (let i = 0; i < fl; i++) baseY += floorH[i] || 2.9;
+                const c = Math.cos(inst.rotationY);
+                const s = Math.sin(inst.rotationY);
+                const toW = (v: [number, number, number]): [number, number, number] => [
+                  inst.offsetX + v[0] * c + v[2] * s,
+                  baseY + v[1],
+                  inst.offsetZ - v[0] * s + v[2] * c,
+                ];
+                setReturnCameraPose({ pos: toW(exitPose.pos), target: toW(exitPose.target) });
+              } else {
+                setReturnCameraPose(null);
+              }
+            } else {
+              setReturnCameraPose(null);
+            }
             setActiveProjectId(null);
             if (returnToHouseId) {
+              setReturnFromProjectId(exitingId);
               setActiveHouseId(returnToHouseId);
               setReturnToHouseId(null);
             }
@@ -406,11 +647,20 @@ export const App: React.FC = () => {
           house={activeHouse}
           projects={projects}
           theme={theme}
+          returnFromProjectId={returnFromProjectId}
+          returnCameraPose={returnCameraPose}
+          holdReturnReveal={Boolean(transitionVeil)}
+          onCanvasReady={releaseSeamlessVeil}
+          onReturnZoomDone={() => {
+            setReturnFromProjectId(null);
+            setReturnCameraPose(null);
+          }}
           onUpdateHouse={handleUpdateHouse}
           onOpenRoom={handleOpenRoomFromHouse}
           onBack={() => {
             setActiveHouseId(null);
             setReturnToHouseId(null);
+            setReturnFromProjectId(null);
           }}
           onToggleTheme={handleToggleTheme}
         />
@@ -452,6 +702,28 @@ export const App: React.FC = () => {
         <NewRoomWizard
           onClose={() => setShowNewWizard(false)}
           onConfirm={handleCreateProject}
+        />
+      )}
+
+      {showNewHouseModal && (
+        <NewHouseModal
+          defaultName={`House ${houses.length + 1}`}
+          onClose={() => setShowNewHouseModal(false)}
+          onConfirm={handleConfirmNewHouse}
+        />
+      )}
+
+      {transitionVeil && (
+        <img
+          src={transitionVeil.url}
+          alt=""
+          className="fixed z-[70] pointer-events-none select-none"
+          style={{
+            top: transitionVeil.rect.top,
+            left: transitionVeil.rect.left,
+            width: transitionVeil.rect.width,
+            height: transitionVeil.rect.height,
+          }}
         />
       )}
 

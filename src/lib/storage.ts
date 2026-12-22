@@ -131,7 +131,7 @@ export function createSampleProject(): Project {
       },
       {
         id: 'sample-tv-1',
-        name: '65" Wall-Mounted OLED TV',
+        name: 'Wall-Mounted OLED TV',
         kind: 'tv',
         subtype: 'wall_tv',
         position: [2.51, 1.25, -0.1],

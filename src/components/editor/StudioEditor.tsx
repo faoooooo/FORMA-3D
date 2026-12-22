@@ -27,6 +27,7 @@ import {
   Square,
   Frame,
   PanelLeft,
+  Home,
   Undo2,
   Camera,
   X,
@@ -45,6 +46,7 @@ import {
   DEFAULT_SCENE_SETTINGS,
   DEFAULT_TEXTURE_ADJUSTMENTS,
   type ColorPalette,
+  type House,
   type ModelTextureAdjustments,
   type Project,
   type RoomItem,
@@ -55,11 +57,13 @@ import {
   formatLength,
   inchesToMeters,
   metersToInches,
+  polygonBounds,
   type WallSegment,
 } from '../../../shared/geometry';
 import { RoomShell3D } from '../three/RoomShell3D';
 import { ArchitecturalItem3D } from '../three/ArchitecturalItems3D';
 import { OutsideEnvironment3D } from '../three/OutsideEnvironment3D';
+import { HouseArrivalGhost } from '../three/HouseArrivalGhost';
 import { FirstPersonController, type ActivePosture } from '../three/FirstPersonController';
 import {
   PlacementAndDragController,
@@ -74,6 +78,22 @@ import { ProductFinderPanel } from './ProductFinderPanel';
 import { ProductLinkModal } from './ProductLinkModal';
 import { GlbEditorModal } from './GlbEditorModal';
 import { StaplePreviewSvg } from './StaplePreviewSvg';
+import {
+  StapleThumbnailQueue,
+  getCachedRoomThumb,
+  type StapleSpec,
+} from '../three/PreviewThumbnailGenerator';
+import {
+  BUILD_CATALOG,
+  BUILD_CATEGORIES,
+  type BuildCatalogItem,
+  type BuildCategoryId,
+} from '../../lib/buildCatalog';
+import {
+  findDoorPortals,
+  getVirtualSharedDoorsForRoom,
+  type DoorPortalTarget,
+} from '../../lib/doorPortals';
 import { apiGenerateGlb, proxyImageUrl } from '../../lib/api';
 import { cacheRemoteGlbInBrowser } from '../../lib/modelStore';
 import { detectItemInteraction, isSeatItem } from '../../lib/interactions';
@@ -81,6 +101,8 @@ import { getEditablePartsForItem } from '../../lib/itemParts';
 import { isDefaultTextureAdjustments, normalizeTextureAdjustments } from '../../lib/textureAdjust';
 import { exportRoomToJson } from '../../lib/roomExport';
 import { useIsMobile } from '../../lib/useIsMobile';
+import { findNearestWallIndex } from '../../lib/cutawayEffects';
+import { checkWallOpeningOverlap } from '../../lib/placementRules';
 import { MobileFpvControls } from './MobileFpvControls';
 
 interface StudioEditorProps {
@@ -88,8 +110,37 @@ interface StudioEditorProps {
   theme: 'dark' | 'light';
   hasAiKey: boolean;
   backLabel?: string;
+  enteredFromHouse?: boolean;
+  holdArrivalGhostFade?: boolean;
+  activeHouseId?: string | null;
+  activeHouseSceneSettings?: Partial<SceneSettings>;
+  allHouses?: House[];
+  allProjects?: Project[];
+  onPortalJump?: (targetProjectId: string, houseId: string) => void;
+  onSelectSceneryHouse?: (houseId: string) => void;
+  onEnterHouse?: (
+    houseId: string,
+    captured?: {
+      url: string;
+      rect: { top: number; left: number; width: number; height: number };
+    } | null,
+    exitPose?: {
+      pos: [number, number, number];
+      target: [number, number, number];
+    } | null
+  ) => void;
+  onCanvasReady?: () => void;
   onUpdateProject: (updated: Project) => void;
-  onBack: () => void;
+  onBack: (
+    captured?: {
+      url: string;
+      rect: { top: number; left: number; width: number; height: number };
+    } | null,
+    exitPose?: {
+      pos: [number, number, number];
+      target: [number, number, number];
+    } | null
+  ) => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
 }
@@ -195,7 +246,7 @@ const ARCHITECTURAL_STAPLES: StapleTemplate[] = [
   },
   // TVs & Essentials
   {
-    name: '65" Wall-Mounted TV',
+    name: 'Wall-Mounted TV',
     kind: 'tv',
     subtype: 'wall_tv',
     dimensions: { width: 1.45, depth: 0.05, height: 0.83 },
@@ -206,7 +257,7 @@ const ARCHITECTURAL_STAPLES: StapleTemplate[] = [
     icon: <Tv className="w-4 h-4" />,
   },
   {
-    name: '55" Standing TV',
+    name: 'Standing TV',
     kind: 'tv',
     subtype: 'stand_tv',
     dimensions: { width: 1.23, depth: 0.24, height: 0.8 },
@@ -272,15 +323,105 @@ const ARCHITECTURAL_STAPLES: StapleTemplate[] = [
   },
 ];
 
+// Smoothly zooms out from the current interior camera FIRST before swapping back to the House!
+const ExitToHouseZoom: React.FC<{
+  active: boolean;
+  roomPoints: Project['room']['points'];
+  wallHeight: number;
+  controlsRef: React.RefObject<OrbitControlsImpl | null>;
+  onComplete: (
+    captured: {
+      url: string;
+      rect: { top: number; left: number; width: number; height: number };
+    } | null,
+    exitPose: { pos: [number, number, number]; target: [number, number, number] }
+  ) => void;
+}> = ({ active, roomPoints, wallHeight, controlsRef, onComplete }) => {
+  const { camera, gl, scene } = useThree();
+  const stateRef = useRef<{
+    startTime: number;
+    startPos: THREE.Vector3;
+    startTarget: THREE.Vector3;
+    endPos: THREE.Vector3;
+    endTarget: THREE.Vector3;
+    done: boolean;
+  } | null>(null);
+
+  useFrame(() => {
+    if (!active) {
+      stateRef.current = null;
+      return;
+    }
+    const now = performance.now();
+    if (!stateRef.current) {
+      const b = polygonBounds(roomPoints);
+      const cx = b.minX + b.width / 2;
+      const cz = b.minY + b.depth / 2;
+      stateRef.current = {
+        startTime: now,
+        startPos: camera.position.clone(),
+        startTarget: controlsRef.current
+          ? controlsRef.current.target.clone()
+          : new THREE.Vector3(cx, wallHeight * 0.4, cz),
+        endPos: new THREE.Vector3(cx + 8.5, Math.max(7.2, wallHeight + 5.2), cz + 10.5),
+        endTarget: new THREE.Vector3(cx, Math.min(1.4, wallHeight * 0.42), cz),
+        done: false,
+      };
+    }
+    const st = stateRef.current;
+    if (st.done) return;
+
+    const DURATION = 540;
+    const rawT = Math.min(1, (now - st.startTime) / DURATION);
+    const eased = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+
+    camera.position.lerpVectors(st.startPos, st.endPos, eased);
+    if (controlsRef.current) {
+      controlsRef.current.target.lerpVectors(st.startTarget, st.endTarget, eased);
+      controlsRef.current.update();
+    } else {
+      const curT = new THREE.Vector3().lerpVectors(st.startTarget, st.endTarget, eased);
+      camera.lookAt(curT);
+    }
+
+    if (rawT >= 1) {
+      st.done = true;
+      let capture: {
+        url: string;
+        rect: { top: number; left: number; width: number; height: number };
+      } | null = null;
+      try {
+        gl.render(scene, camera);
+        const r = gl.domElement.getBoundingClientRect();
+        const url = gl.domElement.toDataURL('image/jpeg', 0.92);
+        if (url && r.width > 0 && r.height > 0) {
+          capture = { url, rect: { top: r.top, left: r.left, width: r.width, height: r.height } };
+        }
+      } catch {
+        capture = null;
+      }
+      onComplete(capture, {
+        pos: [st.endPos.x, st.endPos.y, st.endPos.z],
+        target: [st.endTarget.x, st.endTarget.y, st.endTarget.z],
+      });
+    }
+  });
+
+  return null;
+};
+
 // Camera preset + smooth WASD (+ Q/E + Shift) movement controller working seamlessly on top of OrbitControls
 const CameraRigAndWasd: React.FC<{
   preset: CameraPreset;
   presetTrigger: number;
   wallHeight: number;
+  roomPoints: Project['room']['points'];
+  enteredFromHouse: boolean;
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
-}> = ({ preset, presetTrigger, wallHeight, controlsRef }) => {
+}> = ({ preset, presetTrigger, wallHeight, roomPoints, enteredFromHouse, controlsRef }) => {
   const { camera } = useThree();
   const keysRef = useRef<Set<string>>(new Set());
+  const usedArrivalPoseRef = useRef(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -311,6 +452,24 @@ const CameraRigAndWasd: React.FC<{
   useEffect(() => {
     if (preset !== 'orbit') return;
     const controls = controlsRef.current;
+    // Match HouseEditor's exact interior landing pose on initial entry from a House!
+    if (enteredFromHouse && !usedArrivalPoseRef.current && presetTrigger === 0 && roomPoints.length >= 3) {
+      usedArrivalPoseRef.current = true;
+      const b = polygonBounds(roomPoints);
+      const insetX = Math.max(0.5, b.width * 0.16);
+      const insetZ = Math.max(0.5, b.depth * 0.16);
+      const tx = b.minX + b.width * 0.36;
+      const tz = b.minY + b.depth * 0.36;
+      const ty = Math.min(wallHeight * 0.42, 1.05);
+      camera.position.set(b.maxX - insetX, Math.min(wallHeight - 0.35, 1.65), b.maxY - insetZ);
+      if (controls) {
+        controls.target.set(tx, ty, tz);
+        controls.update();
+      } else {
+        camera.lookAt(tx, ty, tz);
+      }
+      return;
+    }
     camera.position.set(5.6, Math.max(4.2, wallHeight * 1.6), 5.8);
     if (controls) {
       controls.target.set(0, wallHeight * 0.35, 0);
@@ -318,7 +477,7 @@ const CameraRigAndWasd: React.FC<{
     } else {
       camera.lookAt(0, wallHeight * 0.35, 0);
     }
-  }, [preset, presetTrigger, camera, wallHeight, controlsRef]);
+  }, [preset, presetTrigger, camera, wallHeight, controlsRef, enteredFromHouse, roomPoints]);
 
   useFrame((_state, delta) => {
     if (preset !== 'orbit') return;
@@ -365,9 +524,15 @@ interface InteractiveItemProps {
   isFpv: boolean;
   placingActive: boolean;
   surfaceDragging: boolean;
+  cutawayState: 'normal' | 'dot_matrix' | 'hidden';
+  anchoredWallIndex: number | null;
+  wallFadeMapRef: React.MutableRefObject<Record<number, number>>;
   transformMode: 'translate' | 'rotate';
   onSelect: () => void;
   onStartSurfaceDrag: () => void;
+  onDoorDoubleClick: () => void;
+  onDoorPortalHoldStart: (clientX: number, clientY: number) => void;
+  onDoorHoverChange: (hovered: boolean) => void;
   onSeatHeightDetected: (seatHeightM: number) => void;
   onTransformChange: (pos: [number, number, number], rotY: number) => void;
   onDraggingChange: (dragging: boolean) => void;
@@ -380,9 +545,15 @@ const InteractiveItem: React.FC<InteractiveItemProps> = ({
   isFpv,
   placingActive,
   surfaceDragging,
+  cutawayState,
+  anchoredWallIndex,
+  wallFadeMapRef,
   transformMode,
   onSelect,
   onStartSurfaceDrag,
+  onDoorDoubleClick,
+  onDoorPortalHoldStart,
+  onDoorHoverChange,
   onSeatHeightDetected,
   onTransformChange,
   onDraggingChange,
@@ -391,10 +562,18 @@ const InteractiveItem: React.FC<InteractiveItemProps> = ({
   const [groupObj, setGroupObj] = useState<THREE.Group | null>(null);
   const interaction = useMemo(() => detectItemInteraction(item), [item]);
   const isWallLockedOpening = item.kind === 'door' || item.kind === 'window';
+  const isCutawayHidden = cutawayState === 'hidden';
 
   useEffect(() => {
     setGroupObj(groupRef.current);
   }, []);
+
+  // Safety guarantee: release camera lock if TransformControls unmounts mid-drag
+  useEffect(() => {
+    return () => {
+      onDraggingChange(false);
+    };
+  }, [onDraggingChange]);
 
   return (
     <>
@@ -402,30 +581,53 @@ const InteractiveItem: React.FC<InteractiveItemProps> = ({
         ref={groupRef}
         position={item.position}
         rotation={[0, item.rotationY, 0]}
-        userData={{ interactItemId: interaction ? item.id : undefined }}
+        userData={{ interactItemId: !isCutawayHidden && interaction ? item.id : undefined }}
+        onPointerOver={(e) => {
+          if (item.kind === 'door' && !isCutawayHidden) {
+            e.stopPropagation();
+            onDoorHoverChange(true);
+          }
+        }}
+        onPointerOut={() => {
+          if (item.kind === 'door') onDoorHoverChange(false);
+        }}
         onPointerDown={(e) => {
-          // AFTER an object is selected in Orbit, clicking & holding left-click on it drags it across floor & walls!
-          if (isFpv || placingActive || !selected) return;
+          if (isFpv || placingActive || isCutawayHidden) return;
           if (e.button !== 0) return;
+          if (item.kind === 'door') {
+            onDoorPortalHoldStart(e.clientX, e.clientY);
+          }
+          // AFTER an object is selected in Orbit, clicking & holding left-click on it drags it across floor & walls!
+          if (!selected) return;
           e.stopPropagation();
           onStartSurfaceDrag();
         }}
         onClick={(e) => {
-          if (isFpv || placingActive) return;
+          if (isFpv || placingActive || isCutawayHidden) return;
           e.stopPropagation();
           if (!selected) onSelect();
+        }}
+        onDoubleClick={(e) => {
+          if (isFpv || placingActive || isCutawayHidden) return;
+          if (item.kind === 'door') {
+            e.stopPropagation();
+            onDoorDoubleClick();
+          }
         }}
       >
         <ArchitecturalItem3D
           item={item}
-          selected={selected && !isFpv}
-          targeted={isFpv && targeted}
+          selected={selected && !isFpv && !isCutawayHidden}
+          targeted={isFpv && targeted && !isCutawayHidden}
+          cutawayState={cutawayState}
+          anchoredWallIndex={anchoredWallIndex}
+          wallFadeMapRef={wallFadeMapRef}
           onSeatHeightDetected={onSeatHeightDetected}
         />
       </group>
 
       {/* Free-space TransformControls hidden for Doors/Windows so they remain STRICTLY on walls! */}
-      {selected && !isFpv && !placingActive && !surfaceDragging && !isWallLockedOpening && groupObj && (
+      {selected && !isFpv && !placingActive && !surfaceDragging && !isWallLockedOpening && !isCutawayHidden && groupObj && (
         <TransformControls
           object={groupObj}
           mode={transformMode}
@@ -460,25 +662,310 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
   theme,
   hasAiKey,
   backLabel = 'Back to Projects',
+  enteredFromHouse = false,
+  holdArrivalGhostFade = false,
+  activeHouseId = null,
+  activeHouseSceneSettings,
+  allHouses = [],
+  allProjects = [],
+  onPortalJump,
+  onSelectSceneryHouse,
+  onEnterHouse,
+  onCanvasReady,
   onUpdateProject,
   onBack,
   onToggleTheme,
   onOpenSettings,
 }) => {
   const isMobile = useIsMobile();
+  const [buildCategory, setBuildCategory] = useState<BuildCategoryId>('architecture');
+  const [hoveredDoorId, setHoveredDoorId] = useState<string | null>(null);
+  const [portalPicker, setPortalPicker] = useState<{
+    x: number;
+    y: number;
+    targets: DoorPortalTarget[];
+  } | null>(null);
+  const [portalFade, setPortalFade] = useState(0);
+  const [doorHoldProgress, setDoorHoldProgress] = useState(0);
+  const [doorHoldPos, setDoorHoldPos] = useState<{ x: number; y: number } | null>(null);
+  const doorHoldRafRef = useRef<number | null>(null);
+  const doorHoldStartRef = useRef<{ t: number; x: number; y: number; doorId: string } | null>(null);
   const [exportingJson, setExportingJson] = useState(false);
+  const [hiddenWallIndices, setHiddenWallIndices] = useState<Set<number>>(() => new Set());
+  const [snapHint, setSnapHint] = useState<string | null>(null);
+  const [openingError, setOpeningError] = useState<string | null>(null);
+  const [arrivalVeil, setArrivalVeil] = useState(enteredFromHouse);
+  const [stapleThumbs, setStapleThumbs] = useState<Record<string, string>>({});
+  const stapleSpecs = useMemo<StapleSpec[]>(
+    () =>
+      BUILD_CATALOG.filter((s) => s.category === buildCategory).map((s) => ({
+        subtype: s.subtype,
+        name: s.name,
+        kind: s.kind,
+        dimensions: s.dimensions,
+        color: s.color,
+        secondaryColor: s.secondaryColor,
+        mountType: s.mountType,
+      })),
+    [buildCategory]
+  );
+  const handleStapleThumbUpdate = useCallback((patch: Record<string, string>) => {
+    setStapleThumbs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  // Virtual shared doors inherited from touching neighbor rooms in a House!
+  // Automatically appear when connected & disappear when disconnected or source door is deleted!
+  const virtualSharedDoors = useMemo(() => {
+    if (!allHouses.length) return [];
+    return getVirtualSharedDoorsForRoom(
+      project.id,
+      activeHouseId,
+      allHouses,
+      allProjects.length ? allProjects : [project]
+    );
+  }, [project, activeHouseId, allHouses, allProjects]);
+
+  const [virtualDoorOpenMap, setVirtualDoorOpenMap] = useState<Record<string, boolean>>({});
+
+  // Portal targets for the currently hovered door across all Houses (supports both real & virtual shared doors!)
+  const hoveredDoorPortals = useMemo(() => {
+    if (!hoveredDoorId || !allHouses.length) return [];
+    const vd = virtualSharedDoors.find((v) => v.id === hoveredDoorId);
+    if (vd) {
+      return [
+        {
+          houseId: vd.houseId,
+          houseName: vd.houseName,
+          targetProjectId: vd.sourceProjectId,
+          targetRoomName: vd.sourceRoomName,
+          targetInstanceId: vd.sourceInstanceId,
+        },
+      ];
+    }
+    const door = project.items.find((i) => i.id === hoveredDoorId && i.kind === 'door');
+    if (!door) return [];
+    return findDoorPortals(project.id, door, allHouses, allProjects.length ? allProjects : [project]);
+  }, [hoveredDoorId, virtualSharedDoors, project, allHouses, allProjects]);
+
+  const executePortalFadeJump = useCallback(
+    (targetProjectId: string, houseId: string) => {
+      if (!onPortalJump) return;
+      setPortalPicker(null);
+      setPortalFade(1);
+      window.setTimeout(() => {
+        onPortalJump(targetProjectId, houseId);
+        setPortalFade(0);
+      }, 240);
+    },
+    [onPortalJump]
+  );
+
+  const cancelDoorPortalHold = useCallback(() => {
+    if (doorHoldRafRef.current) cancelAnimationFrame(doorHoldRafRef.current);
+    doorHoldRafRef.current = null;
+    doorHoldStartRef.current = null;
+    setDoorHoldProgress(0);
+    setDoorHoldPos(null);
+  }, []);
+
+  const triggerDoorPortal = useCallback(
+    (doorId: string, clientX: number, clientY: number) => {
+      if (!onPortalJump) return;
+      const vd = virtualSharedDoors.find((v) => v.id === doorId);
+      if (vd) {
+        executePortalFadeJump(vd.sourceProjectId, vd.houseId);
+        return;
+      }
+      const door = project.items.find((i) => i.id === doorId && i.kind === 'door');
+      if (!door) return;
+      const targets = findDoorPortals(
+        project.id,
+        door,
+        allHouses,
+        allProjects.length ? allProjects : [project]
+      );
+      if (targets.length === 0) return;
+      if (targets.length === 1) {
+        executePortalFadeJump(targets[0].targetProjectId, targets[0].houseId);
+      } else {
+        setPortalPicker({
+          x: Math.min(window.innerWidth - 260, Math.max(16, clientX)),
+          y: Math.min(window.innerHeight - 220, Math.max(64, clientY)),
+          targets,
+        });
+      }
+    },
+    [virtualSharedDoors, project, allHouses, allProjects, onPortalJump, executePortalFadeJump]
+  );
+
+  const startDoorPortalHold = useCallback(
+    (doorId: string, clientX: number, clientY: number) => {
+      if (!onPortalJump) return;
+      const vd = virtualSharedDoors.find((v) => v.id === doorId);
+      const targets = vd
+        ? [{ houseId: vd.houseId }]
+        : (() => {
+            const door = project.items.find((i) => i.id === doorId && i.kind === 'door');
+            if (!door) return [];
+            return findDoorPortals(
+              project.id,
+              door,
+              allHouses,
+              allProjects.length ? allProjects : [project]
+            );
+          })();
+      if (targets.length === 0) return;
+      cancelDoorPortalHold();
+      doorHoldStartRef.current = { t: performance.now(), x: clientX, y: clientY, doorId };
+      const HOLD_MS = 1000; // 1 second total hold to jump rooms
+      const SHOW_RING_AFTER_MS = 160; // don't flash ring on single click or double click!
+      const tick = () => {
+        const st = doorHoldStartRef.current;
+        if (!st) return;
+        const elapsed = performance.now() - st.t;
+        if (elapsed >= SHOW_RING_AFTER_MS) {
+          setDoorHoldPos({ x: st.x, y: st.y });
+          const p = Math.min(1, (elapsed - SHOW_RING_AFTER_MS) / (HOLD_MS - SHOW_RING_AFTER_MS));
+          setDoorHoldProgress(p);
+        }
+        if (elapsed >= HOLD_MS) {
+          const { x, y, doorId: id } = st;
+          cancelDoorPortalHold();
+          triggerDoorPortal(id, x, y);
+        } else {
+          doorHoldRafRef.current = requestAnimationFrame(tick);
+        }
+      };
+      doorHoldRafRef.current = requestAnimationFrame(tick);
+    },
+    [virtualSharedDoors, project, allHouses, allProjects, onPortalJump, cancelDoorPortalHold, triggerDoorPortal]
+  );
+
+  // Global E (open/close door), F (portal jump), drag-cancel for door hold & guaranteed gizmo unlock!
+  useEffect(() => {
+    const onGlobalMove = (e: PointerEvent) => {
+      const st = doorHoldStartRef.current;
+      if (st && Math.hypot(e.clientX - st.x, e.clientY - st.y) > 6) {
+        // User started dragging the door — immediately hide ring & cancel portal hold!
+        cancelDoorPortalHold();
+      }
+    };
+    const onGlobalUp = () => {
+      setIsDraggingGizmo(false);
+      cancelDoorPortalHold();
+    };
+    const onGlobalKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((e.key === 'e' || e.key === 'E') && hoveredDoorId) {
+        // Check virtual shared door first
+        const vd = virtualSharedDoors.find((v) => v.id === hoveredDoorId);
+        if (vd) {
+          e.preventDefault();
+          setVirtualDoorOpenMap((prev) => ({ ...prev, [vd.id]: !prev[vd.id] }));
+          return;
+        }
+        const door = project.items.find((i) => i.id === hoveredDoorId && i.kind === 'door');
+        if (door) {
+          e.preventDefault();
+          updateItem(door.id, {
+            interactiveState: {
+              ...(door.interactiveState || {}),
+              isOpen: !door.interactiveState?.isOpen,
+            },
+          });
+        }
+      }
+      if ((e.key === 'f' || e.key === 'F') && hoveredDoorId && hoveredDoorPortals.length > 0) {
+        e.preventDefault();
+        triggerDoorPortal(hoveredDoorId, window.innerWidth / 2, window.innerHeight / 2);
+      }
+      if (e.key === 'Escape' && portalPicker) setPortalPicker(null);
+    };
+    window.addEventListener('pointermove', onGlobalMove);
+    window.addEventListener('pointerup', onGlobalUp);
+    window.addEventListener('blur', onGlobalUp);
+    window.addEventListener('keydown', onGlobalKey);
+    return () => {
+      window.removeEventListener('pointermove', onGlobalMove);
+      window.removeEventListener('pointerup', onGlobalUp);
+      window.removeEventListener('blur', onGlobalUp);
+      window.removeEventListener('keydown', onGlobalKey);
+    };
+  }, [
+    hoveredDoorId,
+    hoveredDoorPortals,
+    virtualSharedDoors,
+    project.items,
+    portalPicker,
+    cancelDoorPortalHold,
+    triggerDoorPortal,
+  ]);
+
+  const handleCatalogClick = (tpl: BuildCatalogItem) => {
+    const item: RoomItem = {
+      id: `item-${Date.now()}`,
+      name: tpl.name,
+      kind: tpl.kind,
+      subtype: tpl.subtype,
+      position: [0, tpl.mountType === 'ceiling' ? project.room.wallHeight : 0, 0],
+      rotationY: 0,
+      dimensions:
+        tpl.subtype === 'partition_wall' || tpl.subtype === 'pillar'
+          ? { ...tpl.dimensions, height: project.room.wallHeight }
+          : { ...tpl.dimensions },
+      color: tpl.subtype === 'partition_wall' ? project.room.wallColor : tpl.color,
+      secondaryColor: tpl.secondaryColor,
+      mountType: tpl.mountType,
+      elevation: tpl.elevation,
+    };
+    startPlacingItem(item);
+  };
+  const wallSegmentsMemo = useMemo(
+    () => computeWallSegments(project.room.points),
+    [project.room.points]
+  );
+
+  useEffect(() => {
+    if (!enteredFromHouse) {
+      setArrivalVeil(false);
+      return;
+    }
+    setArrivalVeil(true);
+    const id = requestAnimationFrame(() => setArrivalVeil(false));
+    return () => cancelAnimationFrame(id);
+  }, [enteredFromHouse, project.id]);
+
+  const handleHiddenWallsChange = useCallback((wallIndex: number, hidden: boolean) => {
+    setHiddenWallIndices((prev) => {
+      if (hidden === prev.has(wallIndex)) return prev;
+      const next = new Set(prev);
+      if (hidden) next.add(wallIndex);
+      else next.delete(wallIndex);
+      return next;
+    });
+  }, []);
   const [leftTab, setLeftTab] = useState<LeftTab>('build');
   const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [transformMode, setTransformMode] = useState<'translate' | 'rotate'>('translate');
   const [isDraggingGizmo, setIsDraggingGizmo] = useState(false);
   const [cutawayWalls, setCutawayWalls] = useState(true);
+  const [isExitingToHouse, setIsExitingToHouse] = useState(false);
+  const exitHouseTargetIdRef = useRef<string | null>(null);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('orbit');
   const [presetTrigger, setPresetTrigger] = useState(0);
   const [showSceneSettings, setShowSceneSettings] = useState(false);
   const [showLinkModal, setShowLinkModal] = useState(false);
   const [editingGlbItemId, setEditingGlbItemId] = useState<string | null>(null);
   const [placingItem, setPlacingItem] = useState<RoomItem | null>(null);
+
+  // Combine real room items + live virtual shared doors ONLY for wall cutout projection
+  const itemsForWallCutouts = useMemo(() => {
+    const base = placingItem ? [...project.items, placingItem] : project.items;
+    if (virtualSharedDoors.length === 0) return base;
+    return [...base, ...virtualSharedDoors.map((vd) => vd.item)];
+  }, [project.items, placingItem, virtualSharedDoors]);
   const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
   const [history, setHistory] = useState<Project[]>([]);
   const [upgradingGlb, setUpgradingGlb] = useState(false);
@@ -497,13 +984,19 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
   const orbitControlsRef = useRef<OrbitControlsImpl | null>(null);
   const mobileMoveRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const mobileLookRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const wallFadeMapRef = useRef<Record<number, number>>({});
 
   const isFpv = cameraPreset === 'fpv';
   const isBlueprint = cameraPreset === 'blueprint';
 
   const sceneSettings: SceneSettings = useMemo(
-    () => ({ ...DEFAULT_SCENE_SETTINGS, ...(project.sceneSettings || {}) }),
-    [project.sceneSettings]
+    () => ({
+      ...DEFAULT_SCENE_SETTINGS,
+      ...(project.sceneSettings || {}),
+      // Inherit active House scenery seamlessly so room ↔ house transitions match!
+      ...(activeHouseSceneSettings || {}),
+    }),
+    [project.sceneSettings, activeHouseSceneSettings]
   );
 
   const updateSceneSettings = useCallback(
@@ -671,6 +1164,16 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
 
   const updateItem = useCallback(
     (id: string, patch: Partial<RoomItem>) => {
+      const existing = project.items.find((it) => it.id === id);
+      if (existing && (existing.kind === 'door' || existing.kind === 'window')) {
+        const candidate: RoomItem = { ...existing, ...patch };
+        if (checkWallOpeningOverlap(candidate, project.items, wallSegmentsMemo, id)) {
+          setOpeningError(`Cannot overlap another door or window.`);
+          window.setTimeout(() => setOpeningError(null), 2600);
+          return;
+        }
+      }
+      setOpeningError(null);
       commitProject((prev) => ({
         ...prev,
         items: prev.items.map((it) => {
@@ -684,7 +1187,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
         }),
       }));
     },
-    [commitProject]
+    [commitProject, project.items, wallSegmentsMemo]
   );
 
   const handleInteractWithItem = useCallback(
@@ -888,30 +1391,58 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
     project.unit === 'imperial' ? inchesToMeters(val) : Math.max(0.05, val / 100);
 
   return (
-    <div className="h-[100dvh] w-screen flex flex-col bg-[#f4f5f8] dark:bg-[#090a0e] text-slate-900 dark:text-slate-100 overflow-hidden">
+    <div className="h-[100dvh] w-screen flex flex-col bg-[#f5f5f3] dark:bg-[#101012] text-zinc-900 dark:text-zinc-100 overflow-hidden">
       {/* Top Studio Bar */}
-      <header className="h-14 px-2.5 sm:px-3.5 border-b border-slate-200 dark:border-white/[0.08] bg-white/95 dark:bg-[#0e1017]/95 backdrop-blur-xl flex items-center justify-between gap-2 sm:gap-3 shrink-0 z-20">
+      <header className="h-14 px-2.5 sm:px-3.5 border-b border-zinc-200/80 dark:border-white/[0.07] bg-white/95 dark:bg-[#141417]/95 backdrop-blur-xl flex items-center justify-between gap-2 sm:gap-3 shrink-0 z-20">
         {/* Left: Back + Mobile Drawer Toggle + Project Name */}
         <div className="flex flex-1 items-center gap-1 sm:gap-2.5 min-w-0">
           <button
             type="button"
-            onClick={onBack}
-            className="p-2 rounded-xl border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300 transition shrink-0 flex items-center gap-1.5"
+            onClick={() => {
+              if (enteredFromHouse) {
+                if (isExitingToHouse) return;
+                exitHouseTargetIdRef.current = null;
+                setSelectedId(null);
+                setCameraPreset('orbit');
+                setIsExitingToHouse(true);
+                return;
+              }
+              onBack(null, null);
+            }}
+            className="p-2 rounded-full border border-zinc-200 dark:border-white/10 hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300 transition shrink-0 flex items-center gap-1.5"
             title={backLabel}
           >
             <ArrowLeft className="w-4 h-4" />
             {backLabel !== 'Back to Projects' && (
-              <span className="hidden sm:inline text-xs font-medium pr-0.5">{backLabel.replace(/^Back to\s+/i, '')}</span>
+              <span className="hidden sm:inline text-xs font-medium pr-1">{backLabel.replace(/^Back to\s+/i, '')}</span>
             )}
           </button>
+
+          {!enteredFromHouse && activeHouseId && onEnterHouse && (
+            <button
+              type="button"
+              onClick={() => {
+                if (isExitingToHouse) return;
+                exitHouseTargetIdRef.current = activeHouseId;
+                setSelectedId(null);
+                setCameraPreset('orbit');
+                setIsExitingToHouse(true);
+              }}
+              className="px-2.5 py-1.5 rounded-full border border-zinc-200 dark:border-white/10 bg-zinc-100/80 dark:bg-white/[0.06] hover:bg-zinc-200/80 dark:hover:bg-white/[0.12] text-zinc-700 dark:text-zinc-200 text-xs font-medium flex items-center gap-1.5 transition shrink-0"
+              title="Enter the house containing this room"
+            >
+              <Home className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Enter House</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={() => setMobilePanelOpen((o) => !o)}
-            className={`lg:hidden p-2 rounded-xl border transition shrink-0 flex items-center gap-1 text-xs font-medium ${
+            className={`lg:hidden p-2 rounded-full border transition shrink-0 flex items-center gap-1 text-xs font-medium ${
               mobilePanelOpen
-                ? 'bg-indigo-600 text-white border-indigo-500'
-                : 'border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300'
+                ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 border-transparent'
+                : 'border-zinc-200 dark:border-white/10 hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300'
             }`}
             title="Toggle Studio Tools Panel"
           >
@@ -925,7 +1456,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             onChange={(e) =>
               onUpdateProject({ ...project, name: e.target.value, updatedAt: new Date().toISOString() })
             }
-            className="font-semibold text-xs sm:text-sm bg-transparent border border-transparent hover:border-slate-200 dark:hover:border-white/10 focus:border-indigo-500 rounded-lg px-1.5 sm:px-2 py-1 focus:outline-none truncate min-w-0 flex-1 max-w-[140px] sm:max-w-[200px]"
+            className="font-medium text-xs sm:text-sm bg-transparent border border-transparent hover:border-zinc-200 dark:hover:border-white/10 focus:border-zinc-400 dark:focus:border-white/25 rounded-lg px-1.5 sm:px-2 py-1 focus:outline-none truncate min-w-0 flex-1 max-w-[140px] sm:max-w-[200px]"
           />
 
           <button
@@ -933,46 +1464,44 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             disabled={history.length === 0}
             onClick={handleUndo}
             title="Undo (Ctrl+Z)"
-            className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-35 text-slate-500 dark:text-slate-300 transition shrink-0"
+            className="p-1.5 rounded-full hover:bg-zinc-100 dark:hover:bg-white/[0.08] disabled:opacity-30 text-zinc-500 dark:text-zinc-300 transition shrink-0"
           >
             <Undo2 className="w-4 h-4" />
           </button>
         </div>
 
         {/* Center: Camera & Viewport Toggles (Wide Desktop >= 1280px) */}
-        <div className="hidden xl:flex items-center gap-1 bg-slate-100 dark:bg-white/[0.05] p-1 rounded-xl border border-slate-200/70 dark:border-white/[0.06] shrink-0">
+        <div className="hidden xl:flex items-center gap-1 bg-zinc-100 dark:bg-white/[0.05] p-1 rounded-full border border-zinc-200/70 dark:border-white/[0.06] shrink-0">
           {(
             [
-              { id: 'orbit', label: '3D Orbit', icon: <Camera className="w-3 h-3" /> },
+              { id: 'orbit', label: 'Orbit', icon: <Camera className="w-3 h-3" /> },
               { id: 'blueprint', label: 'Blueprint', icon: <Ruler className="w-3 h-3" /> },
-              { id: 'fpv', label: 'First Person', icon: <Footprints className="w-3 h-3" /> },
+              { id: 'fpv', label: 'Walk', icon: <Footprints className="w-3 h-3" /> },
             ] as const
           ).map((cam) => (
             <button
               key={cam.id}
               type="button"
               onClick={() => switchCameraPreset(cam.id)}
-              className={`px-2.5 py-1 text-xs font-medium rounded-lg flex items-center gap-1 transition ${
+              className={`px-3 py-1 text-xs font-medium rounded-full flex items-center gap-1.5 transition ${
                 cameraPreset === cam.id
-                  ? cam.id === 'fpv'
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : 'bg-white dark:bg-[#1b1f2c] text-indigo-600 dark:text-indigo-300 shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  ? 'bg-white dark:bg-[#27272c] text-zinc-900 dark:text-white shadow-sm'
+                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
               }`}
             >
               {cam.icon} {cam.label}
             </button>
           ))}
 
-          <div className="w-px h-4 bg-slate-300 dark:bg-white/10 mx-0.5" />
+          <div className="w-px h-4 bg-zinc-300 dark:bg-white/10 mx-0.5" />
 
           <button
             type="button"
             onClick={() => setShowSceneSettings((s) => !s)}
-            className={`px-2.5 py-1 text-xs font-medium rounded-lg flex items-center gap-1 transition ${
+            className={`px-2.5 py-1 text-xs font-medium rounded-full flex items-center gap-1 transition ${
               showSceneSettings
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10'
+                ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+                : 'text-zinc-600 dark:text-zinc-300 hover:bg-white/70 dark:hover:bg-white/10'
             }`}
             title="Camera FOV, Lighting, Ambient Occlusion & Outside Environment"
           >
@@ -982,10 +1511,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           <button
             type="button"
             onClick={() => setCutawayWalls((c) => !c)}
-            className={`px-2 py-1 text-xs font-medium rounded-lg transition ${
+            className={`px-2.5 py-1 text-xs font-medium rounded-full transition ${
               cutawayWalls
-                ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                : 'text-slate-500 dark:text-slate-400'
+                ? 'bg-zinc-900/10 dark:bg-white/15 text-zinc-900 dark:text-white'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
             }`}
             title="Automatically hide front walls facing the camera"
           >
@@ -1000,10 +1529,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 room: { ...p.room, showCeiling: !p.room.showCeiling },
               }))
             }
-            className={`px-2 py-1 text-xs font-medium rounded-lg flex items-center gap-1 transition ${
+            className={`px-2.5 py-1 text-xs font-medium rounded-full flex items-center gap-1 transition ${
               project.room.showCeiling
-                ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                : 'text-slate-500 dark:text-slate-400'
+                ? 'bg-zinc-900/10 dark:bg-white/15 text-zinc-900 dark:text-white'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
             }`}
           >
             {project.room.showCeiling ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
@@ -1018,7 +1547,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 unit: project.unit === 'imperial' ? 'metric' : 'imperial',
               })
             }
-            className="px-2 py-1 text-[11px] font-mono font-semibold rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10"
+            className="px-2.5 py-1 text-[11px] font-mono font-medium rounded-full text-zinc-600 dark:text-zinc-300 hover:bg-white/70 dark:hover:bg-white/10"
             title="Toggle Imperial / Metric"
           >
             {project.unit === 'imperial' ? 'FT/IN' : 'M/CM'}
@@ -1030,10 +1559,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           <button
             type="button"
             onClick={() => setShowLinkModal(true)}
-            className="px-2.5 sm:px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-lg shadow-indigo-600/25 flex items-center gap-1.5 transition"
+            className="px-3 sm:px-3.5 py-2 rounded-full bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-medium flex items-center gap-1.5 transition"
           >
             <Link2 className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Import Product Link</span>
+            <span className="hidden sm:inline">Add from Link</span>
             <span className="sm:hidden">Import</span>
           </button>
 
@@ -1049,7 +1578,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
               }
             }}
             title="Export room as portable .forma3d.json file (includes .GLB meshes)"
-            className="hidden sm:flex p-2 rounded-xl border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300 disabled:opacity-50 transition"
+            className="hidden sm:flex p-2 rounded-full border border-zinc-200 dark:border-white/10 hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300 disabled:opacity-50 transition"
           >
             <FileDown className="w-4 h-4" />
           </button>
@@ -1057,10 +1586,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           <button
             type="button"
             onClick={onOpenSettings}
-            title={hasAiKey ? 'Gemini AI Connected' : 'Connect Gemini API Key'}
-            className={`p-2 rounded-xl border transition ${
+            title={hasAiKey ? 'API Key Connected' : 'Connect Gemini API Key'}
+            className={`p-2 rounded-full border transition ${
               hasAiKey
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                ? 'border-zinc-200 dark:border-white/10 hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300'
                 : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
             }`}
           >
@@ -1070,7 +1599,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           <button
             type="button"
             onClick={onToggleTheme}
-            className="p-2 rounded-xl border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300"
+            className="p-2 rounded-full border border-zinc-200 dark:border-white/10 hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300"
           >
             {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
@@ -1078,24 +1607,22 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
       </header>
 
       {/* Compact Camera & View Strip (Mobile, Tablet & Small Laptop < 1280px) */}
-      <div className="xl:hidden flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 border-b border-slate-200 dark:border-white/[0.08] bg-white/90 dark:bg-[#0e1017]/90 overflow-x-auto shrink-0 z-20">
+      <div className="xl:hidden flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 border-b border-zinc-200/80 dark:border-white/[0.07] bg-white/90 dark:bg-[#141417]/90 overflow-x-auto shrink-0 z-20">
         {(
           [
-            { id: 'orbit', label: '3D Orbit' },
+            { id: 'orbit', label: 'Orbit' },
             { id: 'blueprint', label: 'Blueprint' },
-            { id: 'fpv', label: 'First Person' },
+            { id: 'fpv', label: 'Walk' },
           ] as const
         ).map((cam) => (
           <button
             key={cam.id}
             type="button"
             onClick={() => switchCameraPreset(cam.id)}
-            className={`px-2.5 py-1 text-[11px] font-medium rounded-lg shrink-0 flex items-center gap-1 transition ${
+            className={`px-3 py-1 text-[11px] font-medium rounded-full shrink-0 flex items-center gap-1 transition ${
               cameraPreset === cam.id
-                ? cam.id === 'fpv'
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-indigo-600 text-white'
-                : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300'
+                ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+                : 'bg-zinc-100 dark:bg-white/[0.06] text-zinc-600 dark:text-zinc-300'
             }`}
           >
             {cam.id === 'blueprint' && <Ruler className="w-3 h-3" />}
@@ -1106,10 +1633,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
         <button
           type="button"
           onClick={() => setShowSceneSettings((s) => !s)}
-          className={`px-2.5 py-1 text-[11px] font-medium rounded-lg shrink-0 flex items-center gap-1 transition ${
+          className={`px-3 py-1 text-[11px] font-medium rounded-full shrink-0 flex items-center gap-1 transition ${
             showSceneSettings
-              ? 'bg-indigo-600 text-white'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300'
+              ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+              : 'bg-zinc-100 dark:bg-white/[0.06] text-zinc-600 dark:text-zinc-300'
           }`}
         >
           <Sliders className="w-3 h-3" /> Scene
@@ -1117,10 +1644,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
         <button
           type="button"
           onClick={() => setCutawayWalls((c) => !c)}
-          className={`px-2.5 py-1 text-[11px] font-medium rounded-lg shrink-0 transition ${
+          className={`px-3 py-1 text-[11px] font-medium rounded-full shrink-0 transition ${
             cutawayWalls
-              ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400'
+              ? 'bg-zinc-900/10 dark:bg-white/15 text-zinc-900 dark:text-white'
+              : 'bg-zinc-100 dark:bg-white/[0.06] text-zinc-500 dark:text-zinc-400'
           }`}
         >
           Cutaway
@@ -1133,10 +1660,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
               room: { ...p.room, showCeiling: !p.room.showCeiling },
             }))
           }
-          className={`px-2.5 py-1 text-[11px] font-medium rounded-lg shrink-0 transition ${
+          className={`px-3 py-1 text-[11px] font-medium rounded-full shrink-0 transition ${
             project.room.showCeiling
-              ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-              : 'bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400'
+              ? 'bg-zinc-900/10 dark:bg-white/15 text-zinc-900 dark:text-white'
+              : 'bg-zinc-100 dark:bg-white/[0.06] text-zinc-500 dark:text-zinc-400'
           }`}
         >
           Ceiling
@@ -1149,7 +1676,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
               unit: project.unit === 'imperial' ? 'metric' : 'imperial',
             })
           }
-          className="px-2 py-1 text-[11px] font-mono font-semibold rounded-lg shrink-0 bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300"
+          className="px-2.5 py-1 text-[11px] font-mono font-medium rounded-full shrink-0 bg-zinc-100 dark:bg-white/[0.06] text-zinc-600 dark:text-zinc-300"
         >
           {project.unit === 'imperial' ? 'FT/IN' : 'M/CM'}
         </button>
@@ -1164,7 +1691,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
               setExportingJson(false);
             }
           }}
-          className="sm:hidden px-2.5 py-1 text-[11px] font-medium rounded-lg shrink-0 flex items-center gap-1 bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-300 disabled:opacity-50"
+          className="sm:hidden px-3 py-1 text-[11px] font-medium rounded-full shrink-0 flex items-center gap-1 bg-zinc-100 dark:bg-white/[0.06] text-zinc-600 dark:text-zinc-300 disabled:opacity-50"
         >
           <FileDown className="w-3 h-3" /> Export
         </button>
@@ -1182,41 +1709,41 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
 
         {/* Left Sidebar Dock (Responsive slide-over drawer below lg) */}
         <aside
-          className={`fixed lg:static inset-y-0 left-0 z-30 w-[86vw] max-w-[335px] lg:w-[330px] border-r border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#101219] flex flex-col shrink-0 shadow-2xl lg:shadow-none transform transition-transform duration-200 ${
+          className={`fixed lg:static inset-y-0 left-0 z-30 w-[86vw] max-w-[335px] lg:w-[320px] border-r border-zinc-200/80 dark:border-white/[0.07] bg-white dark:bg-[#141417] flex flex-col shrink-0 shadow-2xl lg:shadow-none transform transition-transform duration-200 ${
             mobilePanelOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
           }`}
         >
           {/* Mobile Drawer Close Header */}
-          <div className="lg:hidden px-3.5 py-2.5 border-b border-slate-200 dark:border-white/[0.08] flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Studio Tools
+          <div className="lg:hidden px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-white/[0.07] flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+              Tools
             </span>
             <button
               type="button"
               onClick={() => setMobilePanelOpen(false)}
-              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 text-slate-400"
+              className="p-1.5 rounded-full hover:bg-zinc-100 dark:hover:bg-white/10 text-zinc-400"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
           {/* Tab Rail */}
-          <div className="grid grid-cols-4 p-1.5 gap-1 border-b border-slate-200 dark:border-white/[0.08]">
+          <div className="grid grid-cols-4 p-2 gap-1 border-b border-zinc-200/80 dark:border-white/[0.07]">
             {(
               [
                 { id: 'build', label: 'Build', icon: <Hammer className="w-3.5 h-3.5" /> },
                 { id: 'finishes', label: 'Finishes', icon: <Layers className="w-3.5 h-3.5" /> },
                 { id: 'palette', label: 'Palette', icon: <Palette className="w-3.5 h-3.5" /> },
-                { id: 'shop', label: 'Shop AI', icon: <Search className="w-3.5 h-3.5" /> },
+                { id: 'shop', label: 'Shop', icon: <Search className="w-3.5 h-3.5" /> },
               ] as const
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setLeftTab(t.id)}
-                className={`py-2 px-1 rounded-xl flex flex-col items-center gap-1 text-[10px] font-semibold transition ${
+                className={`py-2 px-1 rounded-xl flex flex-col items-center gap-1 text-[10px] font-medium transition ${
                   leftTab === t.id
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/5'
+                    ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+                    : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-white/[0.06]'
                 }`}
               >
                 {t.icon}
@@ -1226,113 +1753,141 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           </div>
 
           {/* Tab Body */}
-          <div className="flex-1 overflow-y-auto p-4">
+          <div className={`flex-1 min-h-0 ${leftTab === 'build' ? 'flex overflow-hidden' : 'overflow-y-auto p-4'}`}>
             {leftTab === 'build' && (
-              <div className="flex flex-col gap-5">
-                {/* Hero Product Link Card */}
-                <div className="p-3.5 rounded-2xl bg-gradient-to-br from-indigo-600/15 via-violet-600/10 to-transparent border border-indigo-500/25">
-                  <div className="text-xs font-semibold text-indigo-700 dark:text-indigo-200 flex items-center gap-1.5">
-                    <Link2 className="w-4 h-4 text-indigo-400" /> Add Any Real Furniture
-                  </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-300/80 mt-1 leading-relaxed">
-                    Instead of hunting through generic catalogs, paste any product link to pull real dimensions & generate its 3D model.
-                  </p>
+              <>
+                {/* Vertical Room Category Rail (Architecture, Living, Bedroom, Kitchen, Dining, Bath, Office) */}
+                <div className="w-[74px] shrink-0 border-r border-zinc-200/70 dark:border-white/[0.06] bg-zinc-50/80 dark:bg-[#111113] p-1.5 flex flex-col gap-1 overflow-y-auto">
+                  {BUILD_CATEGORIES.filter((c) => !c.houseOnly).map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setBuildCategory(cat.id)}
+                      className={`px-1 py-2 rounded-xl text-[10px] font-medium leading-tight text-center transition ${
+                        buildCategory === cat.id
+                          ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-white/[0.06]'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                  <div className="my-1 border-t border-zinc-200/70 dark:border-white/[0.07]" />
                   <button
                     type="button"
-                    onClick={() => setShowLinkModal(true)}
-                    className="mt-2.5 w-full py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm transition"
+                    onClick={() => setLeftTab('finishes')}
+                    className="px-1 py-2 rounded-xl text-[10px] font-medium leading-tight text-center text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition"
+                    title="Wall paint, wallpaper, floor & ceiling finishes"
                   >
-                    + Import from Product Link
+                    Walls / Floor
                   </button>
                 </div>
 
-                {/* Default Architectural Staples */}
-                {(['Doors', 'Windows', 'TVs & Essentials'] as const).map((grp) => (
-                  <div key={grp}>
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-                      {grp}
+                {/* Category Items Grid */}
+                <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-4">
+                  {/* Compact Link Import Card */}
+                  <div className="p-3 rounded-2xl bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.07]">
+                    <div className="text-[11px] font-medium text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+                      <Link2 className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" /> Import Product
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      {ARCHITECTURAL_STAPLES.filter((s) => s.group === grp).map((tpl) => {
-                        const isPlacing = placingItem?.name === tpl.name;
-                        return (
-                          <button
-                            key={tpl.name}
-                            type="button"
-                            onClick={() => handleStapleClick(tpl)}
-                            className={`p-2 rounded-xl border text-left transition flex flex-col gap-1.5 ${
-                              isPlacing
-                                ? 'border-indigo-500 bg-indigo-500/15 ring-2 ring-indigo-500/40'
-                                : 'border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-white/[0.03] hover:border-indigo-500/40 hover:bg-indigo-50/40 dark:hover:bg-white/[0.06]'
-                            }`}
-                          >
-                            <div className="w-full rounded-lg bg-slate-200/60 dark:bg-[#0d1018] p-1 flex items-center justify-center overflow-hidden">
-                              <StaplePreviewSvg subtype={tpl.subtype} color={tpl.color} />
-                            </div>
-                            <div className="text-xs font-medium text-slate-800 dark:text-slate-100 leading-tight">
-                              {tpl.name}
-                            </div>
-                            <div className="text-[10px] font-mono text-slate-400">
-                              {formatLength(tpl.dimensions.width, project.unit)} ×{' '}
-                              {formatLength(tpl.dimensions.height, project.unit)}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowLinkModal(true)}
+                      className="mt-2 w-full py-1.5 rounded-full bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-[11px] font-medium transition"
+                    >
+                      Paste Product Link
+                    </button>
                   </div>
-                ))}
 
-                {/* Placed Items Scene Outliner */}
-                {project.items.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200 dark:border-white/10">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-                      In This Room ({project.items.length})
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-2">
+                      {BUILD_CATEGORIES.find((c) => c.id === buildCategory)?.label}
                     </div>
-                    <div className="flex flex-col gap-1">
-                      {project.items.map((it) => {
-                        const thumb = proxyImageUrl(it.productMeta?.imageUrl);
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {BUILD_CATALOG.filter((s) => s.category === buildCategory).map((tpl) => {
+                        const isPlacing = placingItem?.name === tpl.name;
+                        const realThumb = stapleThumbs[tpl.subtype];
                         return (
                           <button
-                            key={it.id}
+                            key={`${tpl.category}-${tpl.name}`}
                             type="button"
-                            onClick={() => {
-                              if (!isFpv) setSelectedId(it.id);
-                            }}
-                            className={`px-2 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition ${
-                              selectedId === it.id
-                                ? 'bg-indigo-600 text-white'
-                                : 'hover:bg-slate-100 dark:hover:bg-white/5 text-slate-700 dark:text-slate-300'
+                            onClick={() => handleCatalogClick(tpl)}
+                            className={`p-1.5 rounded-2xl border text-left transition flex flex-col gap-1 ${
+                              isPlacing
+                                ? 'border-zinc-900 dark:border-white/50 bg-zinc-100 dark:bg-white/[0.1]'
+                                : 'border-zinc-200/80 dark:border-white/[0.07] bg-zinc-50/70 dark:bg-white/[0.025] hover:border-zinc-400 dark:hover:border-white/20'
                             }`}
                           >
-                            <div className="flex items-center gap-2 min-w-0">
-                              {thumb ? (
+                            <div className="w-full aspect-[13/9] rounded-xl bg-zinc-100/90 dark:bg-[#1e1e22] overflow-hidden flex items-center justify-center p-1">
+                              {realThumb ? (
                                 <img
-                                  src={thumb}
-                                  alt=""
-                                  className="w-7 h-7 rounded-md object-contain bg-white p-0.5 shrink-0"
+                                  src={realThumb}
+                                  alt={tpl.name}
+                                  className="w-full h-full object-contain"
                                 />
                               ) : (
-                                <div className="w-7 h-7 rounded-md bg-slate-200/70 dark:bg-white/10 p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
-                                  <StaplePreviewSvg subtype={it.subtype} color={it.color} />
-                                </div>
+                                <div className="w-full h-full animate-pulse bg-zinc-200/70 dark:bg-white/[0.04] rounded-lg" />
                               )}
-                              <span className="truncate font-medium">{it.name}</span>
                             </div>
-                            <span
-                              className={`text-[10px] font-mono shrink-0 ${
-                                selectedId === it.id ? 'text-indigo-200' : 'text-slate-400'
-                              }`}
-                            >
-                              {it.kind}
-                            </span>
+                            <div className="text-[10.5px] font-medium text-zinc-800 dark:text-zinc-100 leading-tight px-0.5 truncate">
+                              {tpl.name}
+                            </div>
                           </button>
                         );
                       })}
                     </div>
                   </div>
-                )}
-              </div>
+
+                  {/* Placed Items Scene Outliner */}
+                  {project.items.length > 0 && (
+                    <div className="pt-2 border-t border-zinc-200/80 dark:border-white/10">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-2">
+                        In This Room ({project.items.length})
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        {project.items.map((it) => {
+                          const thumb = proxyImageUrl(it.productMeta?.imageUrl);
+                          return (
+                            <button
+                              key={it.id}
+                              type="button"
+                              onClick={() => {
+                                if (!isFpv) setSelectedId(it.id);
+                              }}
+                              className={`px-2 py-1.5 rounded-xl text-left text-xs flex items-center justify-between gap-2 transition ${
+                                selectedId === it.id
+                                  ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+                                  : 'hover:bg-zinc-100 dark:hover:bg-white/5 text-zinc-700 dark:text-zinc-300'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {thumb ? (
+                                  <img
+                                    src={thumb}
+                                    alt=""
+                                    className="w-6 h-6 rounded-md object-contain bg-white p-0.5 shrink-0"
+                                  />
+                                ) : it.subtype && stapleThumbs[it.subtype] ? (
+                                  <img
+                                    src={stapleThumbs[it.subtype]}
+                                    alt=""
+                                    className="w-6 h-6 rounded-md object-contain shrink-0 bg-zinc-200/70 dark:bg-[#1e1e22] p-0.5"
+                                  />
+                                ) : (
+                                  <div className="w-6 h-6 rounded-md bg-zinc-200/70 dark:bg-white/10 p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
+                                    <StaplePreviewSvg subtype={it.subtype} color={it.color} />
+                                  </div>
+                                )}
+                                <span className="truncate font-medium text-[11px]">{it.name}</span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
             )}
 
             {leftTab === 'finishes' && (
@@ -1413,7 +1968,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             isBlueprint
               ? 'bg-white'
               : sceneSettings.environment === 'studio'
-                ? 'bg-gradient-to-b from-[#dde3ec] to-[#c7d0dd] dark:from-[#121622] dark:to-[#08090d]'
+                ? 'bg-gradient-to-b from-[#ececea] to-[#dbdbd7] dark:from-[#161619] dark:to-[#0c0c0e]'
                 : 'bg-[#090d16]'
           }`}
           onPointerDown={handleViewportPointerDown}
@@ -1421,16 +1976,24 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           onPointerUp={cancelHoldInteract}
           onPointerCancel={cancelHoldInteract}
         >
-          {/* Floating Camera / Lighting / AO / Outside Environment Settings Popover */}
-          {showSceneSettings && (
-            <SceneSettingsPopover
-              settings={sceneSettings}
-              unit={project.unit}
-              onChange={updateSceneSettings}
-              onReset={resetSceneSettings}
-              onClose={() => setShowSceneSettings(false)}
-            />
-          )}
+          {/* Floating Camera / Lighting / AO / Scenery Settings Popover */}
+          {showSceneSettings && (() => {
+            const linkedHouses = allHouses
+              .filter((h) => h.rooms.some((r) => r.projectId === project.id))
+              .map((h) => ({ id: h.id, name: h.name }));
+            return (
+              <SceneSettingsPopover
+                settings={sceneSettings}
+                unit={project.unit}
+                linkedHouses={linkedHouses}
+                selectedHouseId={activeHouseId || linkedHouses[0]?.id || null}
+                onSelectHouse={(hid) => onSelectSceneryHouse?.(hid)}
+                onChange={updateSceneSettings}
+                onReset={resetSceneSettings}
+                onClose={() => setShowSceneSettings(false)}
+              />
+            );
+          })()}
 
           {isBlueprint ? (
             <BlueprintView2D
@@ -1471,15 +2034,42 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             return (
               <Canvas
                 shadows={sceneSettings.shadowsEnabled}
+                gl={{
+                  toneMapping: THREE.NeutralToneMapping,
+                  toneMappingExposure: 1.0,
+                  preserveDrawingBuffer: true,
+                }}
                 camera={{ position: [5.6, 4.4, 5.8], fov: sceneSettings.fov }}
+                onCreated={() => {
+                  if (!onCanvasReady) return;
+                  requestAnimationFrame(() => requestAnimationFrame(() => onCanvasReady()));
+                }}
                 onPointerMissed={() => {
                   if (!placingItem && !draggingItemId && !isFpv) setSelectedId(null);
                 }}
               >
+                <ExitToHouseZoom
+                  active={isExitingToHouse}
+                  roomPoints={project.room.points}
+                  wallHeight={project.room.wallHeight || 2.74}
+                  controlsRef={orbitControlsRef}
+                  onComplete={(capture, exitPose) => {
+                    const targetHouseId = exitHouseTargetIdRef.current;
+                    exitHouseTargetIdRef.current = null;
+                    setIsExitingToHouse(false);
+                    if (targetHouseId && onEnterHouse) {
+                      onEnterHouse(targetHouseId, capture, exitPose);
+                    } else {
+                      onBack(capture, exitPose);
+                    }
+                  }}
+                />
                 <CameraRigAndWasd
                   preset={cameraPreset}
                   presetTrigger={presetTrigger}
                   wallHeight={project.room.wallHeight}
+                  roomPoints={project.room.points}
+                  enteredFromHouse={enteredFromHouse}
                   controlsRef={orbitControlsRef}
                 />
 
@@ -1498,9 +2088,11 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   onTargetChange={setFpvTargetId}
                 />
 
-                {/* Live Mouse-Follow Placement Ghost (Stopped by Walls) + Select-Then-Drag Surface Snapper */}
+                {/* Live Mouse-Follow Placement Ghost (Stopped by Walls) + Smart Slow-Drag Snapper & Anti-Overlap */}
                 <PlacementAndDragController
                   room={project.room}
+                  items={project.items}
+                  hiddenWallIndices={hiddenWallIndices}
                   placingItem={placingItem}
                   draggingItem={
                     draggingItemId
@@ -1514,6 +2106,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   onCancelPlace={() => setPlacingItem(null)}
                   onDragUpdate={updateItemLive}
                   onDragEnd={() => setDraggingItemId(null)}
+                  onSnapHintChange={setSnapHint}
                 />
 
                 {/* Dynamic Studio & Outdoor Lighting */}
@@ -1539,22 +2132,123 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   color="#dbeafe"
                 />
 
-                {/* Outside Environment (Default Studio Grid or Sky/Lawn/Sunset/Night City/Ocean/Forest) */}
-                <OutsideEnvironment3D
-                  preset={sceneSettings.environment}
-                  theme={theme}
-                  sunAzimuth={sceneSettings.sunAzimuth}
-                  sunElevation={sceneSettings.sunElevation}
-                />
+                {/* Outside Environment (Mix & Match Ground, Sky, Surroundings & Time of Day!) */}
+                {/* Outside Environment shifted inversely by room's saved House placement so the room sits at its exact world spot! */}
+                <group
+                  rotation={[0, -(project.housePlacement?.rotationY || 0), 0]}
+                >
+                  <group
+                    position={[
+                      -(project.housePlacement?.offsetX || 0),
+                      -(project.housePlacement?.baseY || 0),
+                      -(project.housePlacement?.offsetZ || 0),
+                    ]}
+                  >
+                    <OutsideEnvironment3D
+                      preset={sceneSettings.environment}
+                      scenery={sceneSettings.scenery}
+                      timeOfDay={sceneSettings.timeOfDay}
+                      theme={theme}
+                      sunAzimuth={sceneSettings.sunAzimuth}
+                      sunElevation={sceneSettings.sunElevation}
+                      roomFootprints={
+                        project.room.points.length >= 3
+                          ? (() => {
+                              const b = polygonBounds(project.room.points);
+                              const t = project.room.wallThickness || 0.14;
+                              const hp = project.housePlacement;
+                              const c = Math.cos(hp?.rotationY || 0);
+                              const s = Math.sin(hp?.rotationY || 0);
+                              const lcx = b.minX + b.width / 2;
+                              const lcz = b.minY + b.depth / 2;
+                              const wcx = (hp?.offsetX || 0) + lcx * c + lcz * s;
+                              const wcz = (hp?.offsetZ || 0) - lcx * s + lcz * c;
+                              const hw = (Math.abs(c) * b.width + Math.abs(s) * b.depth) / 2 + t;
+                              const hd = (Math.abs(s) * b.width + Math.abs(c) * b.depth) / 2 + t;
+                              return [
+                                {
+                                  minX: wcx - hw,
+                                  maxX: wcx + hw,
+                                  minZ: wcz - hd,
+                                  maxZ: wcz + hd,
+                                },
+                              ];
+                            })()
+                          : []
+                      }
+                    />
+                    {/* Non-interactive visual ghost of the rest of the House fading out over 0.5s on arrival! */}
+                    {enteredFromHouse && activeHouseId && (() => {
+                      const arrivalHouse = allHouses.find((h) => h.id === activeHouseId);
+                      if (!arrivalHouse) return null;
+                      return (
+                        <HouseArrivalGhost
+                          key={`arrival-${arrivalHouse.id}-${project.id}`}
+                          house={arrivalHouse}
+                          activeProjectId={project.id}
+                          allProjects={allProjects}
+                          season={sceneSettings.scenery?.season || 'summer'}
+                          durationMs={500}
+                          holdFade={holdArrivalGhostFade}
+                        />
+                      );
+                    })()}
+                  </group>
+                </group>
 
-                {/* Room Shell (Floor, Walls with REAL Door/Window Cutouts, Wallpaper, Ceiling + Crevice AO) */}
+                {/* Room Shell (Floor, Walls with REAL Door/Window Cutouts + Live Shared House Doors!) */}
                 <RoomShell3D
                   room={project.room}
-                  items={placingItem ? [...project.items, placingItem] : project.items}
+                  items={itemsForWallCutouts}
                   cutawayWalls={cutawayWalls}
                   aoEnabled={sceneSettings.aoEnabled}
                   aoIntensity={sceneSettings.aoIntensity}
+                  wallFadeMapRef={wallFadeMapRef}
+                  onHiddenWallsChange={handleHiddenWallsChange}
                 />
+
+                {/* Live Virtual Shared Doors inherited from touching neighbor rooms in a House */}
+                {virtualSharedDoors.map((vd) => {
+                  const isOpen = Boolean(virtualDoorOpenMap[vd.id]);
+                  const doorItem: RoomItem = {
+                    ...vd.item,
+                    interactiveState: { ...(vd.item.interactiveState || {}), isOpen },
+                  };
+                  const onHiddenWall = cutawayWalls && hiddenWallIndices.has(vd.wallIndex);
+                  return (
+                    <group
+                      key={vd.id}
+                      position={doorItem.position}
+                      rotation={[0, doorItem.rotationY, 0]}
+                      onPointerOver={(e) => {
+                        if (!onHiddenWall) {
+                          e.stopPropagation();
+                          setHoveredDoorId(vd.id);
+                        }
+                      }}
+                      onPointerOut={() =>
+                        setHoveredDoorId((prev) => (prev === vd.id ? null : prev))
+                      }
+                      onPointerDown={(e) => {
+                        if (isFpv || placingItem || onHiddenWall || e.button !== 0) return;
+                        startDoorPortalHold(vd.id, e.clientX, e.clientY);
+                      }}
+                      onDoubleClick={(e) => {
+                        if (isFpv || placingItem || onHiddenWall) return;
+                        e.stopPropagation();
+                        setVirtualDoorOpenMap((prev) => ({ ...prev, [vd.id]: !prev[vd.id] }));
+                      }}
+                    >
+                      <ArchitecturalItem3D
+                        item={doorItem}
+                        selected={false}
+                        cutawayState={onHiddenWall ? 'hidden' : 'normal'}
+                        anchoredWallIndex={vd.wallIndex}
+                        wallFadeMapRef={wallFadeMapRef}
+                      />
+                    </group>
+                  );
+                })}
 
                 {/* Live Placement Preview Ghost (follows mouse & stops cleanly at walls until clicked!) */}
                 {placingItem && (
@@ -1567,31 +2261,62 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                 )}
 
                 {/* Placed Architectural Items & AI Product 3D Models */}
-                {project.items.map((item) => (
-                  <InteractiveItem
-                    key={item.id}
-                    item={item}
-                    selected={selectedId === item.id}
-                    targeted={activeInteractItem?.id === item.id}
-                    isFpv={isFpv}
-                    placingActive={Boolean(placingItem)}
-                    surfaceDragging={draggingItemId === item.id}
-                    transformMode={transformMode}
-                    onSelect={() => {
-                      if (!placingItem && !isFpv) setSelectedId(item.id);
-                    }}
-                    onStartSurfaceDrag={() => startSurfaceDrag(item.id)}
-                    onSeatHeightDetected={(seatHeightM) => {
-                      if (item.seatHeight === undefined) {
-                        updateItemLive(item.id, { seatHeight: seatHeightM });
+                {project.items.map((item) => {
+                  const anchoredWall =
+                    item.kind === 'door' || item.kind === 'window' || item.mountType === 'wall'
+                      ? findNearestWallIndex(item, wallSegmentsMemo, project.room.wallThickness)
+                      : null;
+                  const onHiddenWall =
+                    cutawayWalls && anchoredWall !== null && hiddenWallIndices.has(anchoredWall);
+                  const cutawayState: 'normal' | 'dot_matrix' | 'hidden' = onHiddenWall
+                    ? item.kind === 'door' || item.kind === 'window'
+                      ? 'hidden'
+                      : 'dot_matrix'
+                    : 'normal';
+
+                  return (
+                    <InteractiveItem
+                      key={item.id}
+                      item={item}
+                      selected={selectedId === item.id}
+                      targeted={activeInteractItem?.id === item.id}
+                      isFpv={isFpv}
+                      placingActive={Boolean(placingItem)}
+                      surfaceDragging={draggingItemId === item.id}
+                      cutawayState={cutawayState}
+                      anchoredWallIndex={anchoredWall}
+                      wallFadeMapRef={wallFadeMapRef}
+                      transformMode={transformMode}
+                      onSelect={() => {
+                        if (!placingItem && !isFpv) setSelectedId(item.id);
+                      }}
+                      onStartSurfaceDrag={() => startSurfaceDrag(item.id)}
+                      onDoorDoubleClick={() => {
+                        if (item.kind === 'door') {
+                          updateItem(item.id, {
+                            interactiveState: {
+                              ...(item.interactiveState || {}),
+                              isOpen: !item.interactiveState?.isOpen,
+                            },
+                          });
+                        }
+                      }}
+                      onDoorPortalHoldStart={(cx, cy) => startDoorPortalHold(item.id, cx, cy)}
+                      onDoorHoverChange={(hovered) =>
+                        setHoveredDoorId((prev) => (hovered ? item.id : prev === item.id ? null : prev))
                       }
-                    }}
-                    onTransformChange={(pos, rotY) =>
-                      updateItem(item.id, { position: pos, rotationY: rotY })
-                    }
-                    onDraggingChange={setIsDraggingGizmo}
-                  />
-                ))}
+                      onSeatHeightDetected={(seatHeightM) => {
+                        if (item.seatHeight === undefined) {
+                          updateItemLive(item.id, { seatHeight: seatHeightM });
+                        }
+                      }}
+                      onTransformChange={(pos, rotY) =>
+                        updateItem(item.id, { position: pos, rotationY: rotY })
+                      }
+                      onDraggingChange={setIsDraggingGizmo}
+                    />
+                  );
+                })}
 
                 {/* Ambient Occlusion Contact Shadows */}
                 {sceneSettings.aoEnabled && (
@@ -1734,6 +2459,31 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             </div>
           )}
 
+          {/* Live Drag Coordinate & Snap Status Pill */}
+          {(draggingItemId || snapHint) && !isFpv && !isBlueprint && !placingItem && (() => {
+            const dragItem = draggingItemId
+              ? project.items.find((i) => i.id === draggingItemId)
+              : null;
+            const isBlocked = Boolean(snapHint && snapHint.startsWith('Blocked'));
+            return (
+              <div
+                className={`pointer-events-none absolute top-3.5 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full text-[11px] font-medium shadow-md border backdrop-blur-xl flex items-center gap-2 ${
+                  isBlocked
+                    ? 'bg-rose-600/90 border-rose-400/50 text-white'
+                    : 'bg-white/92 dark:bg-[#161619]/92 border-zinc-200/80 dark:border-white/10 text-zinc-800 dark:text-zinc-100'
+                }`}
+              >
+                {snapHint && <span>{snapHint}</span>}
+                {dragItem && (
+                  <span className="font-mono text-[10.5px] opacity-75">
+                    X: {formatLength(dragItem.position[0], project.unit)} · Z:{' '}
+                    {formatLength(dragItem.position[2], project.unit)}
+                  </span>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Live Mouse/Touch-Follow Placement Banner */}
           {placingItem && !isBlueprint && !isFpv && (
             <div className="absolute top-3 sm:top-4 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-1.5rem)] px-3.5 sm:px-4 py-2 sm:py-2.5 rounded-2xl bg-emerald-600 text-white shadow-xl shadow-emerald-600/35 flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-xs font-medium text-center">
@@ -1777,7 +2527,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
 
           {/* Bottom Floating Quick Controls (hidden in Blueprint, and hidden in mobile FPV where joystick lives) */}
           {!isBlueprint && !(isMobile && isFpv) && (
-            <div className="absolute bottom-3 sm:bottom-4 left-1/2 -translate-x-1/2 z-10 max-w-[calc(100%-1.5rem)] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-2xl bg-white/85 dark:bg-[#11141d]/85 backdrop-blur-xl border border-slate-200 dark:border-white/10 shadow-lg text-xs">
+            <div className="absolute bottom-3 sm:bottom-4 left-1/2 -translate-x-1/2 z-10 max-w-[calc(100%-1.5rem)] flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full bg-white/90 dark:bg-[#161619]/90 backdrop-blur-xl border border-zinc-200/80 dark:border-white/[0.08] shadow-md text-xs">
               {isFpv ? (
                 <span className="text-[11px] text-slate-600 dark:text-slate-300 px-1 truncate">
                   WASD Walk · Shift Jog · Hold Right-Click Look ·{' '}
@@ -1789,10 +2539,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   <button
                     type="button"
                     onClick={() => setTransformMode('translate')}
-                    className={`px-2.5 py-1 rounded-lg flex items-center gap-1 font-medium transition shrink-0 ${
+                      className={`px-2.5 py-1 rounded-full flex items-center gap-1 font-medium transition shrink-0 ${
                       transformMode === 'translate'
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/10'
+                        ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+                        : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-white/10'
                     }`}
                     title="Move Tool (G)"
                   >
@@ -1801,10 +2551,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   <button
                     type="button"
                     onClick={() => setTransformMode('rotate')}
-                    className={`px-2.5 py-1 rounded-lg flex items-center gap-1 font-medium transition shrink-0 ${
+                      className={`px-2.5 py-1 rounded-full flex items-center gap-1 font-medium transition shrink-0 ${
                       transformMode === 'rotate'
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/10'
+                        ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950'
+                        : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-white/10'
                     }`}
                     title="Rotate Tool (R)"
                   >
@@ -1823,7 +2573,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
-              className="absolute inset-x-3 bottom-16 max-h-[48dvh] sm:inset-x-auto sm:top-4 sm:right-4 sm:bottom-auto sm:w-72 sm:max-h-[calc(100%-5.5rem)] z-20 overflow-y-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#11141d]/95 backdrop-blur-xl shadow-2xl p-3.5 sm:p-4 flex flex-col gap-3 select-text"
+              className="absolute inset-x-3 bottom-16 max-h-[48dvh] sm:inset-x-auto sm:top-4 sm:right-4 sm:bottom-auto sm:w-72 sm:max-h-[calc(100%-5.5rem)] z-20 overflow-y-auto rounded-2xl border border-zinc-200/80 dark:border-white/[0.08] bg-white/95 dark:bg-[#161619]/95 backdrop-blur-xl shadow-xl p-3.5 sm:p-4 flex flex-col gap-3 select-text"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
@@ -1850,15 +2600,23 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
 
               {/* Preview Image in Inspector */}
               {selectedItem.productMeta?.imageUrl ? (
-                <div className="h-28 rounded-xl overflow-hidden border border-slate-200 dark:border-white/10 bg-white flex items-center justify-center p-2">
+                <div className="h-28 rounded-xl overflow-hidden border border-zinc-200 dark:border-white/10 bg-white flex items-center justify-center p-2">
                   <img
                     src={proxyImageUrl(selectedItem.productMeta.imageUrl)}
                     alt={selectedItem.name}
                     className="max-w-full max-h-full object-contain"
                   />
                 </div>
+              ) : selectedItem.subtype && stapleThumbs[selectedItem.subtype] ? (
+                <div className="h-24 rounded-xl overflow-hidden border border-zinc-200 dark:border-white/10 bg-zinc-100 dark:bg-[#1c1c20] flex items-center justify-center">
+                  <img
+                    src={stapleThumbs[selectedItem.subtype]}
+                    alt={selectedItem.name}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
               ) : (
-                <div className="h-20 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-100/80 dark:bg-[#0d1018] flex items-center justify-center p-2">
+                <div className="h-20 rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-100/80 dark:bg-[#1c1c20] flex items-center justify-center p-2">
                   <StaplePreviewSvg subtype={selectedItem.subtype} color={selectedItem.color} />
                 </div>
               )}
@@ -1918,6 +2676,68 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
                   </button>
                 );
               })()}
+
+              {/* Position / Coordinate System (X / Y / Z) */}
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Position ({project.unit === 'imperial' ? 'inches' : 'meters'})
+                  </div>
+                  <span className="text-[10px] font-mono text-zinc-400">
+                    {formatLength(selectedItem.position[0], project.unit)},{' '}
+                    {formatLength(selectedItem.position[2], project.unit)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {([0, 1, 2] as const).map((axis) => {
+                    const axisLabel = axis === 0 ? 'X' : axis === 1 ? 'Y' : 'Z';
+                    const isDoorY = axis === 1 && selectedItem.kind === 'door';
+                    const displayVal =
+                      project.unit === 'imperial'
+                        ? Number(metersToInches(selectedItem.position[axis]).toFixed(1))
+                        : Number(selectedItem.position[axis].toFixed(2));
+                    return (
+                      <div
+                        key={axisLabel}
+                        className={`p-1.5 rounded-lg border ${
+                          isDoorY
+                            ? 'bg-zinc-100/60 dark:bg-white/[0.02] border-zinc-200/60 dark:border-white/[0.06] opacity-55'
+                            : 'bg-zinc-50 dark:bg-white/5 border-zinc-200 dark:border-white/10'
+                        }`}
+                      >
+                        <div className="text-[9px] uppercase text-zinc-400">{axisLabel}</div>
+                        <input
+                          type="number"
+                          step={project.unit === 'imperial' ? 1 : 0.05}
+                          disabled={isDoorY}
+                          value={displayVal}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            const meters =
+                              project.unit === 'imperial' ? inchesToMeters(v) : v;
+                            const nextPos: [number, number, number] = [
+                              ...selectedItem.position,
+                            ] as [number, number, number];
+                            nextPos[axis] =
+                              axis === 1 ? Math.max(0, Number(meters.toFixed(3))) : Number(meters.toFixed(3));
+                            updateItem(selectedItem.id, {
+                              position: nextPos,
+                              ...(axis === 1 ? { elevation: nextPos[1] } : {}),
+                            });
+                          }}
+                          className="w-full bg-transparent text-xs font-mono font-semibold focus:outline-none"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+                {openingError && (
+                  <div className="mt-1.5 text-[10.5px] font-medium text-rose-500 bg-rose-500/10 border border-rose-500/20 rounded-lg px-2 py-1">
+                    {openingError}
+                  </div>
+                )}
+              </div>
 
               {/* Dimensions Editor + Reset to Product Dimensions */}
               <div>
@@ -2364,6 +3184,102 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({
           />
         );
       })()}
+      {/* Seamless Door Hold (2s) Progress Ring */}
+      {doorHoldProgress > 0 && doorHoldPos && (
+        <div
+          className="pointer-events-none fixed z-50 -translate-x-1/2 -translate-y-1/2"
+          style={{ left: doorHoldPos.x, top: doorHoldPos.y }}
+        >
+          <svg className="w-11 h-11 -rotate-90" viewBox="0 0 44 44">
+            <circle cx="22" cy="22" r="18" fill="rgba(16,16,18,0.55)" stroke="rgba(255,255,255,0.2)" strokeWidth="3" />
+            <circle
+              cx="22"
+              cy="22"
+              r="18"
+              fill="none"
+              stroke="#10b981"
+              strokeWidth="3.5"
+              strokeLinecap="round"
+              strokeDasharray={113.1}
+              strokeDashoffset={113.1 * (1 - doorHoldProgress)}
+            />
+          </svg>
+        </div>
+      )}
+
+      {/* Subtle Door Hover Portal Hint (E / double-click open + F / Hold 1s enter neighbor room!) */}
+      {!isFpv && hoveredDoorId && !placingItem && !draggingItemId && (
+        <div className="pointer-events-none fixed bottom-16 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full bg-zinc-900/90 dark:bg-zinc-100/95 text-white dark:text-zinc-950 text-[11px] font-medium shadow-lg backdrop-blur-md">
+          <strong>E</strong> or double-click to open/close
+          {hoveredDoorPortals.length === 1 && (
+            <> · <strong>F</strong> or Hold 1s → {hoveredDoorPortals[0].targetRoomName}</>
+          )}
+          {hoveredDoorPortals.length > 1 && (
+            <> · <strong>F</strong> or Hold 1s → Choose connected room ({hoveredDoorPortals.length})</>
+          )}
+        </div>
+      )}
+
+      {/* Multi-House Connected Door Portal Picker Popup (at mouse cursor!) */}
+      {portalPicker && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setPortalPicker(null)} />
+          <div
+            className="fixed z-50 w-64 rounded-2xl border border-zinc-200 dark:border-white/10 bg-white/95 dark:bg-[#161619]/95 backdrop-blur-xl shadow-2xl p-2 flex flex-col gap-1"
+            style={{ left: portalPicker.x, top: portalPicker.y }}
+          >
+            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Go to connected room
+            </div>
+            {portalPicker.targets.map((t) => {
+              const targetProj = allProjects.find((p) => p.id === t.targetProjectId);
+              const thumb = targetProj ? getCachedRoomThumb(targetProj) : null;
+              return (
+                <button
+                  key={`${t.houseId}-${t.targetInstanceId}`}
+                  type="button"
+                  onClick={() => executePortalFadeJump(t.targetProjectId, t.houseId)}
+                  className="w-full p-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.08] flex items-center gap-2.5 text-left transition"
+                >
+                  <div className="w-12 h-9 rounded-lg bg-zinc-200 dark:bg-white/10 overflow-hidden shrink-0 flex items-center justify-center text-[10px] text-zinc-400">
+                    {thumb ? (
+                      <img src={thumb} alt="" className="w-full h-full object-cover" />
+                    ) : (
+                      '3D'
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-zinc-900 dark:text-white truncate">
+                      {t.targetRoomName}
+                    </div>
+                    <div className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                      in {t.houseName}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {/* Door-to-room black crossfade veil ONLY used when traveling between rooms via a door */}
+      {portalFade > 0 && (
+        <div
+          className="pointer-events-none fixed inset-0 z-[60] bg-[#101012] transition-opacity duration-200"
+          style={{ opacity: portalFade }}
+        />
+      )}
+
+      {/* Single-context offscreen 3D thumbnail generator for Build staples (auto-unmounts once cached!) */}
+      <StapleThumbnailQueue
+        key={buildCategory}
+        staples={stapleSpecs}
+        theme={theme}
+        onUpdate={handleStapleThumbUpdate}
+      />
+
+      {/* No black veil when arriving directly from House Builder (zoom-in transition is clean!) */}
     </div>
   );
 };

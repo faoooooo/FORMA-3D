@@ -3,6 +3,11 @@ import * as THREE from 'three';
 import { useThree } from '@react-three/fiber';
 import type { RoomConfig, RoomItem } from '../../../shared/types';
 import { computeWallSegments, type WallSegment } from '../../../shared/geometry';
+import {
+  applySlowDragSnap,
+  checkWallOpeningOverlap,
+  resolveFloorItemOverlap,
+} from '../../lib/placementRules';
 
 // Clamp a floor/ceiling item's (x, z) so it cleanly stops flush against interior room walls!
 export function clampPositionToWalls(
@@ -102,6 +107,8 @@ export function snapItemToWall(
 
 interface PlacementAndDragControllerProps {
   room: RoomConfig;
+  items: RoomItem[];
+  hiddenWallIndices?: Set<number>;
   placingItem: RoomItem | null;
   draggingItem: RoomItem | null;
   onUpdatePlacing: (patch: Partial<RoomItem>) => void;
@@ -109,10 +116,13 @@ interface PlacementAndDragControllerProps {
   onCancelPlace: () => void;
   onDragUpdate: (id: string, patch: Partial<RoomItem>) => void;
   onDragEnd: () => void;
+  onSnapHintChange?: (hint: string | null) => void;
 }
 
 export const PlacementAndDragController: React.FC<PlacementAndDragControllerProps> = ({
   room,
+  items,
+  hiddenWallIndices,
   placingItem,
   draggingItem,
   onUpdatePlacing,
@@ -120,6 +130,7 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
   onCancelPlace,
   onDragUpdate,
   onDragEnd,
+  onSnapHintChange,
 }) => {
   const { camera, gl, scene } = useThree();
   const segments = useMemo(() => computeWallSegments(room.points), [room.points]);
@@ -136,14 +147,39 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
   placingRef.current = placingItem;
   const draggingRef = useRef(draggingItem);
   draggingRef.current = draggingItem;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const hiddenWallsRef = useRef<Set<number>>(hiddenWallIndices || new Set());
+  hiddenWallsRef.current = hiddenWallIndices || new Set();
+  const snapHintRef = useRef(onSnapHintChange);
+  snapHintRef.current = onSnapHintChange;
+  const lastMoveRef = useRef<{ x: number; y: number; t: number; speed: number } | null>(null);
+  const lastHintRef = useRef<string | null>(null);
+
+  const setHint = (msg: string | null) => {
+    if (msg !== lastHintRef.current) {
+      lastHintRef.current = msg;
+      snapHintRef.current?.(msg);
+    }
+  };
 
   useEffect(() => {
     const active = Boolean(placingItem || draggingItem);
-    if (!active) return;
+    if (!active) {
+      setHint(null);
+      lastMoveRef.current = null;
+      return;
+    }
 
     const dom = gl.domElement;
 
-    const computeSurfaceSnap = (clientX: number, clientY: number, item: RoomItem, allowFloorToWall: boolean) => {
+    const computeSurfaceSnap = (
+      clientX: number,
+      clientY: number,
+      item: RoomItem,
+      allowFloorToWall: boolean,
+      isSlowDrag: boolean
+    ): Partial<RoomItem> | null => {
       const rect = dom.getBoundingClientRect();
       const ndc = new THREE.Vector2(
         ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
@@ -151,10 +187,16 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
       );
       raycasterRef.current.setFromCamera(ndc, camera);
 
-      // Collect visible room wall meshes (non-cutaway walls carry userData.isRoomWall)
+      const hiddenSet = hiddenWallsRef.current;
+
+      // Collect ONLY visible (non-cutaway) room wall meshes — never allow dragging/snapping onto hidden walls!
       const wallMeshes: THREE.Object3D[] = [];
       scene.traverse((obj) => {
-        if ((obj as THREE.Mesh).isMesh && obj.userData?.isRoomWall) {
+        if (
+          (obj as THREE.Mesh).isMesh &&
+          obj.userData?.isRoomWall &&
+          !hiddenSet.has(obj.userData.wallIndex)
+        ) {
           wallMeshes.push(obj);
         }
       });
@@ -162,9 +204,13 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
       const wallHits = raycasterRef.current.intersectObjects(wallMeshes, false);
       const firstWallHit = wallHits[0] || null;
       const hitWallSeg =
-        firstWallHit && typeof firstWallHit.object.userData?.wallIndex === 'number'
+        firstWallHit &&
+        typeof firstWallHit.object.userData?.wallIndex === 'number' &&
+        !hiddenSet.has(firstWallHit.object.userData.wallIndex)
           ? segments[firstWallHit.object.userData.wallIndex] || null
           : null;
+
+      const visibleSegments = segments.filter((s) => !hiddenSet.has(s.index));
 
       // 1. Ceiling-mounted items
       if (item.mountType === 'ceiling' && !allowFloorToWall) {
@@ -178,6 +224,7 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
             item.rotationY,
             segments
           );
+          setHint(null);
           return {
             position: [clamped.x, room.wallHeight, clamped.z] as [number, number, number],
           };
@@ -185,55 +232,96 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
         return null;
       }
 
-      // 2. Doors & Windows ALWAYS snap to walls (with real live cutout!)
+      // 2. Doors & Windows ALWAYS snap to VISIBLE walls only, and NEVER overlap each other!
       const isOpening = item.kind === 'door' || item.kind === 'window';
       if (isOpening || (item.mountType === 'wall' && !allowFloorToWall)) {
+        let wallPatch: ReturnType<typeof snapItemToWall> | null = null;
         if (firstWallHit && hitWallSeg) {
-          return snapItemToWall(firstWallHit.point, hitWallSeg, item, room.wallHeight, room.wallThickness);
-        }
-        // Fallback: project floor hit to closest wall so ghost stays responsive smoothly
-        const floorPt = new THREE.Vector3();
-        if (raycasterRef.current.ray.intersectPlane(floorPlaneRef.current, floorPt) && segments.length > 0) {
-          let bestSeg = segments[0];
-          let bestDist = Infinity;
-          for (const seg of segments) {
-            const d = Math.hypot(floorPt.x - seg.midX, floorPt.z - seg.midZ);
-            if (d < bestDist) {
-              bestDist = d;
-              bestSeg = seg;
-            }
-          }
-          const synthPt = new THREE.Vector3(
-            floorPt.x,
-            item.kind === 'door' ? 0 : item.elevation ?? 1.15,
-            floorPt.z
+          wallPatch = snapItemToWall(
+            firstWallHit.point,
+            hitWallSeg,
+            item,
+            room.wallHeight,
+            room.wallThickness
           );
-          return snapItemToWall(synthPt, bestSeg, item, room.wallHeight, room.wallThickness);
+        } else if (visibleSegments.length > 0) {
+          // Fallback: project floor hit ONLY onto closest VISIBLE wall
+          const floorPt = new THREE.Vector3();
+          if (raycasterRef.current.ray.intersectPlane(floorPlaneRef.current, floorPt)) {
+            let bestSeg = visibleSegments[0];
+            let bestDist = Infinity;
+            for (const seg of visibleSegments) {
+              const d = Math.hypot(floorPt.x - seg.midX, floorPt.z - seg.midZ);
+              if (d < bestDist) {
+                bestDist = d;
+                bestSeg = seg;
+              }
+            }
+            const synthPt = new THREE.Vector3(
+              floorPt.x,
+              item.kind === 'door' ? 0 : item.elevation ?? 1.15,
+              floorPt.z
+            );
+            wallPatch = snapItemToWall(synthPt, bestSeg, item, room.wallHeight, room.wallThickness);
+          }
         }
-        return null;
+
+        if (wallPatch && isOpening) {
+          const candidate: RoomItem = { ...item, ...wallPatch };
+          if (checkWallOpeningOverlap(candidate, itemsRef.current, segments, item.id)) {
+            setHint(`Blocked · ${item.kind} overlaps another opening`);
+            return null; // Never allow doors/windows inside each other!
+          }
+        }
+        setHint(null);
+        return wallPatch;
       }
 
-      // 3. Floor & Versatile items (when dragging in Orbit, pushing onto a wall snaps it onto the wall!)
+      // 3. Floor & Versatile items (when dragging in Orbit, pushing onto a VISIBLE wall snaps it onto the wall!)
       const floorHitPt = new THREE.Vector3();
       const hasFloorHit = raycasterRef.current.ray.intersectPlane(floorPlaneRef.current, floorHitPt);
 
       if (allowFloorToWall && firstWallHit && hitWallSeg) {
-        // Check whether the wall hit is closer than floor hit (meaning user pushed cursor onto a wall!)
         const floorDist = hasFloorHit ? camera.position.distanceTo(floorHitPt) : Infinity;
         if (firstWallHit.distance <= floorDist + 0.08 && firstWallHit.point.y >= 0.22) {
-          return snapItemToWall(firstWallHit.point, hitWallSeg, item, room.wallHeight, room.wallThickness);
+          setHint(null);
+          return snapItemToWall(
+            firstWallHit.point,
+            hitWallSeg,
+            item,
+            room.wallHeight,
+            room.wallThickness
+          );
         }
       }
 
       if (hasFloorHit) {
+        let fx = floorHitPt.x;
+        let fz = floorHitPt.z;
+        let snapLabel: string | null = null;
+
+        // Smart snapping engages ONLY when dragging slowly (fast drag ignores snapping completely!)
+        if (isSlowDrag) {
+          const snapped = applySlowDragSnap(fx, fz, item, itemsRef.current, segments);
+          fx = snapped.x;
+          fz = snapped.z;
+          snapLabel = snapped.snapLabel;
+        }
+
+        // Prevent dragging objects inside each other (sliding smoothly out along free axis!)
+        const noOverlap = resolveFloorItemOverlap(fx, fz, item, itemsRef.current);
+        fx = noOverlap.x;
+        fz = noOverlap.z;
+
         const clamped = clampPositionToWalls(
-          floorHitPt.x,
-          floorHitPt.z,
+          fx,
+          fz,
           item.dimensions.width,
           item.dimensions.depth,
           item.rotationY,
           segments
         );
+        setHint(snapLabel);
         return {
           position: [clamped.x, 0, clamped.z] as [number, number, number],
           mountType: 'floor' as const,
@@ -244,12 +332,29 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
       return null;
     };
 
+    const computeDragSpeedSlow = (clientX: number, clientY: number): boolean => {
+      const now = performance.now();
+      const prev = lastMoveRef.current;
+      if (!prev) {
+        lastMoveRef.current = { x: clientX, y: clientY, t: now, speed: 0 };
+        return true;
+      }
+      const dt = Math.max(0.008, (now - prev.t) / 1000);
+      const instSpeed = Math.hypot(clientX - prev.x, clientY - prev.y) / dt;
+      // Blend responsively in screen-density-independent CSS px/sec:
+      // slow drag (<= 90 CSS px/sec) engages magnetic snapping; faster dragging bypasses snapping!
+      const smoothSpeed = prev.speed * 0.35 + instSpeed * 0.65;
+      lastMoveRef.current = { x: clientX, y: clientY, t: now, speed: smoothSpeed };
+      return smoothSpeed <= 90;
+    };
+
     const onPointerMove = (e: PointerEvent) => {
+      const isSlow = computeDragSpeedSlow(e.clientX, e.clientY);
       if (placingRef.current) {
-        const patch = computeSurfaceSnap(e.clientX, e.clientY, placingRef.current, false);
+        const patch = computeSurfaceSnap(e.clientX, e.clientY, placingRef.current, false, isSlow);
         if (patch) onUpdatePlacing(patch);
       } else if (draggingRef.current) {
-        const patch = computeSurfaceSnap(e.clientX, e.clientY, draggingRef.current, true);
+        const patch = computeSurfaceSnap(e.clientX, e.clientY, draggingRef.current, true, isSlow);
         if (patch) onDragUpdate(draggingRef.current.id, patch);
       }
     };
@@ -259,17 +364,30 @@ export const PlacementAndDragController: React.FC<PlacementAndDragControllerProp
       if (e.button === 0) {
         e.preventDefault();
         e.stopPropagation();
-        const patch = computeSurfaceSnap(e.clientX, e.clientY, placingRef.current, false);
+        const curr = placingRef.current;
+        const patch = computeSurfaceSnap(e.clientX, e.clientY, curr, false, true);
         if (patch) onUpdatePlacing(patch);
+        const finalCandidate: RoomItem = { ...curr, ...(patch || {}) };
+        if (
+          (finalCandidate.kind === 'door' || finalCandidate.kind === 'window') &&
+          checkWallOpeningOverlap(finalCandidate, itemsRef.current, segments, finalCandidate.id)
+        ) {
+          setHint(`Cannot place · ${finalCandidate.kind} overlaps another opening`);
+          return;
+        }
+        setHint(null);
         onConfirmPlace();
       } else if (e.button === 2) {
         e.preventDefault();
+        setHint(null);
         onCancelPlace();
       }
     };
 
     const onPointerUp = (e: PointerEvent) => {
       if (draggingRef.current && e.button === 0) {
+        setHint(null);
+        lastMoveRef.current = null;
         onDragEnd();
       }
     };

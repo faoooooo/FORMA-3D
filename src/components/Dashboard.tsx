@@ -1,9 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Plus,
   Sun,
   Moon,
-  Sparkles,
   Trash2,
   Copy,
   Box,
@@ -24,6 +23,12 @@ import type { AuthUser, House, Project } from '../../shared/types';
 import type { AuthStorageMode } from '../lib/authApi';
 import { formatArea, formatLength, polygonArea, polygonBounds } from '../../shared/geometry';
 import { exportRoomToJson, importRoomFromJson } from '../lib/roomExport';
+import {
+  HouseThumbnailQueue,
+  RoomThumbnailQueue,
+  getCachedHouseThumb,
+  getCachedRoomThumb,
+} from './three/PreviewThumbnailGenerator';
 
 interface DashboardProps {
   projects: Project[];
@@ -64,9 +69,10 @@ const FloorplanMiniSvg: React.FC<{ project: Project }> = ({ project }) => {
       <path
         d={path}
         fill={project.room.floorColor}
-        fillOpacity="0.24"
-        stroke={project.room.wallColor === '#ffffff' ? '#94a3b8' : '#818cf8'}
-        strokeWidth={Math.max(w, h) * 0.025}
+        fillOpacity="0.28"
+        stroke="#71717a"
+        strokeOpacity="0.7"
+        strokeWidth={Math.max(w, h) * 0.022}
         strokeLinejoin="round"
       />
       {project.items
@@ -150,8 +156,9 @@ const HouseMiniSvg: React.FC<{ house: House; projects: Project[] }> = ({ house, 
           <path
             d={s.path}
             fill={s.color}
-            fillOpacity="0.32"
-            stroke="#818cf8"
+            fillOpacity="0.34"
+            stroke="#71717a"
+            strokeOpacity="0.8"
             strokeWidth={Math.max(w, h) * 0.02}
             strokeLinejoin="round"
           />
@@ -194,7 +201,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [activeTab, setActiveTab] = useState<'rooms' | 'houses'>('rooms');
   const [importError, setImportError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [roomThumbs, setRoomThumbs] = useState<Record<string, string>>({});
+  const [houseThumbs, setHouseThumbs] = useState<Record<string, string>>({});
   const importInputRef = useRef<HTMLInputElement>(null);
+
+  const handleRoomThumbReady = useCallback((projectId: string, dataUrl: string) => {
+    setRoomThumbs((prev) => ({ ...prev, [projectId]: dataUrl }));
+  }, []);
+  const handleHouseThumbReady = useCallback((houseId: string, dataUrl: string) => {
+    setHouseThumbs((prev) => ({ ...prev, [houseId]: dataUrl }));
+  }, []);
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -240,28 +256,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#f4f5f8] dark:bg-[#090a0e] text-slate-900 dark:text-slate-100 transition-colors">
+    <div className="min-h-[100dvh] bg-[#f5f5f3] dark:bg-[#101012] text-zinc-900 dark:text-zinc-100 transition-colors">
       {/* Top Navigation */}
-      <header className="sticky top-0 z-30 border-b border-slate-200/80 dark:border-white/[0.07] bg-white/80 dark:bg-[#0c0e14]/80 backdrop-blur-xl">
+      <header className="sticky top-0 z-30 border-b border-zinc-200/80 dark:border-white/[0.07] bg-white/85 dark:bg-[#141417]/85 backdrop-blur-xl">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-lg shadow-indigo-500/25 shrink-0">
-              <Box className="w-5 h-5 text-white" />
+            <div className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 flex items-center justify-center shrink-0">
+              <Box className="w-4 h-4 text-white dark:text-zinc-950" />
             </div>
             <div className="min-w-0">
-              <div className="font-bold tracking-tight text-base leading-none truncate">FORMA 3D</div>
-              <div className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                AI Product-to-3D Room Studio
+              <div className="font-semibold tracking-tight text-[15px] leading-none truncate">FORMA 3D</div>
+              <div className="hidden sm:block text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 truncate">
+                Interior Space Studio
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {installPrompt && (
               <button
                 type="button"
                 onClick={handleInstallApp}
-                className="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 flex items-center gap-1.5 transition"
+                className="px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-zinc-50 dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-200 flex items-center gap-1.5 transition"
                 title="Install FORMA 3D as a Desktop / Home Screen App"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -272,23 +288,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <button
               type="button"
               onClick={onOpenSettings}
-              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium border flex items-center gap-1.5 transition ${
                 hasAiKey
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                  ? 'border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.04] text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-white/[0.08]'
                   : 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-300'
               }`}
-              title={hasAiKey ? 'Gemini AI Active' : 'Connect Gemini Key'}
+              title={hasAiKey ? 'API Key Connected' : 'Connect Gemini Key'}
             >
-              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  hasAiKey ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
+              <KeyRound className="w-3.5 h-3.5 shrink-0 sm:hidden" />
               <span className="hidden md:inline">
-                {hasAiKey ? 'Gemini AI Active' : 'Connect Gemini Key'}
+                {hasAiKey ? 'API Ready' : 'API Key'}
               </span>
             </button>
 
             <button
               type="button"
               onClick={onToggleTheme}
-              className="p-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-100 dark:hover:bg-white/10 text-slate-600 dark:text-slate-300 transition"
+              className="p-2 rounded-full border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.04] hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300 transition"
               title={`Switch to ${theme === 'dark' ? 'Light' : 'Dark'} Mode`}
             >
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -297,10 +318,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <button
               type="button"
               onClick={onNewProject}
-              className="px-3 sm:px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/25 flex items-center gap-1.5 transition"
+              className="px-3.5 sm:px-4 py-2 rounded-full bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs sm:text-sm font-medium flex items-center gap-1.5 transition"
             >
               <Plus className="w-4 h-4" />
-              <span className="hidden sm:inline">New Project</span>
+              <span className="hidden sm:inline">New Room</span>
               <span className="sm:hidden">New</span>
             </button>
 
@@ -313,7 +334,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   className="pl-1.5 pr-2.5 py-1 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-100 dark:hover:bg-white/10 flex items-center gap-2 transition"
                   title={`${user.name} (${user.email})`}
                 >
-                  <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+                  <span className="w-7 h-7 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11px] font-semibold flex items-center justify-center shrink-0">
                     {initials}
                   </span>
                   <div className="hidden md:block text-left leading-tight">
@@ -395,42 +416,39 @@ export const Dashboard: React.FC<DashboardProps> = ({
       {/* Main Content */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-7 sm:py-10">
         {/* Hero Header */}
-        <div className="mb-6 sm:mb-8 flex flex-col md:flex-row md:items-end justify-between gap-5">
+        <div className="mb-7 sm:mb-9 flex flex-col md:flex-row md:items-end justify-between gap-5">
           <div>
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-600 dark:text-indigo-300 text-[11px] sm:text-xs font-medium mb-3">
-              <Sparkles className="w-3.5 h-3.5 shrink-0" /> Paste any furniture link → real dimensions & 3D .GLB
-            </div>
-            <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
+            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
               {user
-                ? `${user.name.split(' ')[0]}'s ${activeTab === 'houses' ? 'Modular Houses' : 'Room Projects'}`
+                ? `${user.name.split(' ')[0]}'s ${activeTab === 'houses' ? 'Houses' : 'Rooms'}`
                 : activeTab === 'houses'
-                  ? 'Your Modular Houses'
-                  : 'Your Room Projects'}
+                  ? 'Houses'
+                  : 'Rooms'}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5 max-w-xl">
+            <p className="text-xs sm:text-sm text-zinc-500 dark:text-zinc-400 mt-1.5 max-w-xl leading-relaxed">
               {activeTab === 'houses' ? (
-                'Combine multiple saved rooms into one unified 3D house. Add, remove, or reposition rooms modularly — double-click any room to edit it.'
+                'Combine saved rooms in one 3D space. Touching doors merge across walls automatically.'
               ) : user ? (
                 <>
-                  Signed in as <strong className="text-slate-700 dark:text-slate-200">{user.email}</strong> — all rooms & houses automatically save to your account.
+                  Signed in as <strong className="font-medium text-zinc-800 dark:text-zinc-200">{user.email}</strong> — projects sync automatically.
                 </>
               ) : (
                 <>
-                  Sketch your floorplan in 2D, export/import rooms as JSON, or{' '}
+                  Draft floorplans, place real products, export JSON, or{' '}
                   <button
                     type="button"
                     onClick={() => onOpenAuth('register')}
-                    className="text-indigo-500 dark:text-indigo-400 font-semibold hover:underline"
+                    className="text-zinc-900 dark:text-zinc-100 font-medium underline underline-offset-4 decoration-zinc-400 hover:decoration-zinc-900 dark:hover:decoration-white transition"
                   >
-                    create an account
+                    sign in
                   </button>{' '}
-                  to store & sync projects.
+                  to sync across devices.
                 </>
               )}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {activeTab === 'rooms' ? (
               <>
                 <input
@@ -444,22 +462,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   type="button"
                   disabled={importing}
                   onClick={() => importInputRef.current?.click()}
-                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 disabled:opacity-60 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition"
+                  className="px-3.5 py-2 rounded-full border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.04] hover:bg-zinc-50 dark:hover:bg-white/[0.08] disabled:opacity-60 text-xs sm:text-sm font-medium text-zinc-700 dark:text-zinc-200 flex items-center gap-1.5 transition"
                 >
-                  <Upload className="w-4 h-4 text-emerald-400" />
-                  {importing ? 'Importing...' : 'Import Room'}
+                  <Upload className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
+                  {importing ? 'Importing...' : 'Import'}
                 </button>
                 <button
                   type="button"
                   onClick={onLoadSample}
-                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition"
+                  className="px-3.5 py-2 rounded-full border border-zinc-200 dark:border-white/10 bg-white dark:bg-white/[0.04] hover:bg-zinc-50 dark:hover:bg-white/[0.08] text-xs sm:text-sm font-medium text-zinc-700 dark:text-zinc-200 flex items-center gap-1.5 transition"
                 >
-                  <Layers className="w-4 h-4 text-indigo-400" /> Demo Studio
+                  <Layers className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" /> Demo
                 </button>
                 <button
                   type="button"
                   onClick={onNewProject}
-                  className="px-4 sm:px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/25 flex items-center gap-1.5 transition"
+                  className="px-4 sm:px-5 py-2 rounded-full bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs sm:text-sm font-medium flex items-center gap-1.5 transition"
                 >
                   <Plus className="w-4 h-4" /> New Room
                 </button>
@@ -468,7 +486,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <button
                 type="button"
                 onClick={onCreateHouse}
-                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/25 flex items-center gap-2 transition"
+                className="px-5 py-2 rounded-full bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs sm:text-sm font-medium flex items-center gap-2 transition"
               >
                 <Plus className="w-4 h-4" /> New House
               </button>
@@ -478,14 +496,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
         {/* Rooms / Houses Segmented Switcher */}
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center p-1 rounded-2xl bg-slate-200/70 dark:bg-white/[0.06] border border-slate-200 dark:border-white/[0.07]">
+          <div className="inline-flex items-center p-1 rounded-full bg-zinc-200/70 dark:bg-white/[0.05] border border-zinc-200/80 dark:border-white/[0.06]">
             <button
               type="button"
               onClick={() => setActiveTab('rooms')}
-              className={`px-4 py-1.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition ${
+              className={`px-4 py-1.5 rounded-full text-xs sm:text-sm font-medium flex items-center gap-1.5 transition ${
                 activeTab === 'rooms'
-                  ? 'bg-white dark:bg-[#161925] text-indigo-600 dark:text-indigo-300 shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  ? 'bg-white dark:bg-[#232328] text-zinc-900 dark:text-white shadow-sm'
+                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
               }`}
             >
               <Box className="w-3.5 h-3.5" /> Rooms ({projects.length})
@@ -493,10 +511,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('houses')}
-              className={`px-4 py-1.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition ${
+              className={`px-4 py-1.5 rounded-full text-xs sm:text-sm font-medium flex items-center gap-1.5 transition ${
                 activeTab === 'houses'
-                  ? 'bg-white dark:bg-[#161925] text-indigo-600 dark:text-indigo-300 shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  ? 'bg-white dark:bg-[#232328] text-zinc-900 dark:text-white shadow-sm'
+                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
               }`}
             >
               <Home className="w-3.5 h-3.5" /> Houses ({houses.length})
@@ -516,27 +534,40 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <button
               type="button"
               onClick={onCreateHouse}
-              className="group min-h-[270px] rounded-2xl border-2 border-dashed border-slate-300 dark:border-white/12 hover:border-indigo-500 dark:hover:border-indigo-400/70 bg-white/60 dark:bg-white/[0.02] hover:bg-indigo-50/40 dark:hover:bg-indigo-500/[0.05] p-6 flex flex-col items-center justify-center text-center transition-all"
+              className="group min-h-[268px] rounded-2xl border border-dashed border-zinc-300 dark:border-white/15 hover:border-zinc-500 dark:hover:border-white/30 bg-white/50 dark:bg-white/[0.015] hover:bg-white dark:hover:bg-white/[0.03] p-6 flex flex-col items-center justify-center text-center transition-all"
             >
-              <div className="w-14 h-14 rounded-2xl bg-indigo-500/10 group-hover:bg-indigo-500/20 border border-indigo-500/20 flex items-center justify-center mb-4 transition">
-                <Home className="w-7 h-7 text-indigo-500 dark:text-indigo-400" />
+              <div className="w-11 h-11 rounded-2xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center mb-3.5 transition group-hover:scale-105">
+                <Home className="w-5 h-5 text-zinc-700 dark:text-zinc-200" />
               </div>
-              <div className="font-semibold text-base text-slate-900 dark:text-white">
-                Create Modular House
+              <div className="font-medium text-sm text-zinc-900 dark:text-white">
+                New House
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-[220px]">
-                Snap multiple room files together in one 3D space. Add/remove rooms anytime & double-click to edit.
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 max-w-[200px] leading-relaxed">
+                Place rooms side by side. Shared doors connect automatically.
               </p>
             </button>
 
-            {houses.map((house) => (
+            {houses.map((house) => {
+              const hThumb = houseThumbs[house.id] || getCachedHouseThumb(house, projects);
+              return (
               <div
                 key={house.id}
                 onClick={() => onOpenHouse(house.id)}
-                className="group cursor-pointer rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12141b] hover:border-indigo-500/50 hover:shadow-xl hover:shadow-indigo-500/10 overflow-hidden flex flex-col transition-all"
+                className="group cursor-pointer rounded-2xl border border-zinc-200/80 dark:border-white/[0.07] bg-white dark:bg-[#161619] hover:border-zinc-400/70 dark:hover:border-white/20 hover:shadow-lg hover:shadow-black/5 dark:hover:shadow-black/30 overflow-hidden flex flex-col transition-all"
               >
-                <div className="relative h-44 bg-slate-100/90 dark:bg-[#0d0f15] p-5 border-b border-slate-200/70 dark:border-white/[0.06]">
-                  <HouseMiniSvg house={house} projects={projects} />
+                <div className="relative h-44 bg-zinc-200/60 dark:bg-[#1c1c20] overflow-hidden border-b border-zinc-200/60 dark:border-white/[0.06]">
+                  {hThumb ? (
+                    <img
+                      src={hThumb}
+                      alt={`${house.name} exterior preview`}
+                      className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                    />
+                  ) : (
+                    <div className="w-full h-full p-5 flex items-center justify-center opacity-75">
+                      <HouseMiniSvg house={house} projects={projects} />
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/25 via-transparent to-transparent pointer-events-none" />
                   <div className="absolute top-3 left-3">
                     <span className="px-2 py-0.5 rounded-md bg-black/55 backdrop-blur-sm text-[11px] font-mono text-white">
                       {house.rooms.length} {house.rooms.length === 1 ? 'room' : 'rooms'}
@@ -569,14 +600,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     </div>
                   </div>
                   <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-white/[0.06]">
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Modular 3D</span>
-                    <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
-                      Open House →
+                    <span className="text-[11px] text-zinc-500 dark:text-zinc-400">Modular House</span>
+                    <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 group-hover:text-zinc-900 dark:group-hover:text-white transition">
+                      Open →
                     </span>
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
         /* Projects Grid */
@@ -585,16 +617,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <button
             type="button"
             onClick={onNewProject}
-            className="group min-h-[270px] rounded-2xl border-2 border-dashed border-slate-300 dark:border-white/12 hover:border-indigo-500 dark:hover:border-indigo-400/70 bg-white/60 dark:bg-white/[0.02] hover:bg-indigo-50/40 dark:hover:bg-indigo-500/[0.05] p-6 flex flex-col items-center justify-center text-center transition-all"
+            className="group min-h-[268px] rounded-2xl border border-dashed border-zinc-300 dark:border-white/15 hover:border-zinc-500 dark:hover:border-white/30 bg-white/50 dark:bg-white/[0.015] hover:bg-white dark:hover:bg-white/[0.03] p-6 flex flex-col items-center justify-center text-center transition-all"
           >
-            <div className="w-14 h-14 rounded-2xl bg-indigo-500/10 group-hover:bg-indigo-500/20 border border-indigo-500/20 flex items-center justify-center mb-4 transition">
-              <Plus className="w-7 h-7 text-indigo-500 dark:text-indigo-400" />
+            <div className="w-11 h-11 rounded-2xl bg-zinc-100 dark:bg-white/[0.06] flex items-center justify-center mb-3.5 transition group-hover:scale-105">
+              <Plus className="w-5 h-5 text-zinc-700 dark:text-zinc-200" />
             </div>
-            <div className="font-semibold text-base text-slate-900 dark:text-white">
-              Create New Room
+            <div className="font-medium text-sm text-zinc-900 dark:text-white">
+              New Room
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-[220px]">
-              Sketch walls in 2D, set height, wallpaper & flooring, then jump straight into 3D.
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 max-w-[200px] leading-relaxed">
+              Sketch a floorplan, set finishes, then furnish in 3D.
             </p>
           </button>
 
@@ -602,16 +634,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
           {projects.map((proj) => {
             const area = polygonArea(proj.room.points);
             const activePal = proj.palettes.find((p) => p.id === proj.activePaletteId) || proj.palettes[0];
+            const interiorThumb = roomThumbs[proj.id] || getCachedRoomThumb(proj);
 
             return (
               <div
                 key={proj.id}
                 onClick={() => onOpenProject(proj.id)}
-                className="group cursor-pointer rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12141b] hover:border-indigo-500/50 hover:shadow-xl hover:shadow-indigo-500/10 overflow-hidden flex flex-col transition-all"
+                className="group cursor-pointer rounded-2xl border border-zinc-200/80 dark:border-white/[0.07] bg-white dark:bg-[#161619] hover:border-zinc-400/70 dark:hover:border-white/20 hover:shadow-lg hover:shadow-black/5 dark:hover:shadow-black/30 overflow-hidden flex flex-col transition-all"
               >
-                {/* Floorplan SVG Preview */}
-                <div className="relative h-44 bg-slate-100/90 dark:bg-[#0d0f15] p-5 border-b border-slate-200/70 dark:border-white/[0.06]">
-                  <FloorplanMiniSvg project={proj} />
+                {/* Real 3D Interior Preview */}
+                <div className="relative h-44 bg-zinc-200/60 dark:bg-[#1c1c20] overflow-hidden border-b border-zinc-200/60 dark:border-white/[0.06]">
+                  {interiorThumb ? (
+                    <img
+                      src={interiorThumb}
+                      alt={`${proj.name} interior preview`}
+                      className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                    />
+                  ) : (
+                    <div className="w-full h-full p-5 flex items-center justify-center opacity-70">
+                      <FloorplanMiniSvg project={proj} />
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/25 via-transparent to-transparent pointer-events-none" />
                   <div className="absolute top-3 left-3 flex items-center gap-1.5">
                     <span className="px-2 py-0.5 rounded-md bg-black/55 backdrop-blur-sm text-[11px] font-mono text-white">
                       {formatArea(area, proj.unit)}
@@ -705,8 +749,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         </>
                       )}
                     </div>
-                    <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
-                      Open Studio →
+                    <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 group-hover:text-zinc-900 dark:group-hover:text-white transition">
+                      Open →
                     </span>
                   </div>
                 </div>
@@ -716,6 +760,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
         )}
       </main>
+
+      {/* Single-context offscreen 3D interior room preview generator (auto-unmounts when ready!) */}
+      {activeTab === 'rooms' && projects.length > 0 && (
+        <RoomThumbnailQueue projects={projects} onThumbReady={handleRoomThumbReady} />
+      )}
+      {activeTab === 'houses' && houses.length > 0 && (
+        <HouseThumbnailQueue
+          houses={houses}
+          projects={projects}
+          onThumbReady={handleHouseThumbReady}
+        />
+      )}
     </div>
   );
 };

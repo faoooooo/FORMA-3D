@@ -10,71 +10,36 @@ import {
   Footprints,
 } from 'lucide-react';
 import {
-  DEFAULT_SCENE_SETTINGS,
-  type OutsideEnvironmentPreset,
   type SceneSettings,
 } from '../../../shared/types';
 import { formatLength } from '../../../shared/geometry';
+import { SceneryControls } from '../scenery/SceneryControls';
+import { resolveScenery } from '../../lib/timeOfDay';
 
 interface SceneSettingsPopoverProps {
   settings: SceneSettings;
   unit: 'imperial' | 'metric';
+  hideSceneryTab?: boolean;
+  linkedHouses?: Array<{ id: string; name: string }>;
+  selectedHouseId?: string | null;
+  onSelectHouse?: (houseId: string) => void;
   onChange: (patch: Partial<SceneSettings>) => void;
   onReset: () => void;
   onClose: () => void;
 }
 
-const ENV_OPTIONS: Array<{
-  id: OutsideEnvironmentPreset;
-  label: string;
-  desc: string;
-  gradient: string;
-}> = [
-  {
-    id: 'studio',
-    label: 'Default Studio',
-    desc: 'Clean backdrop + drafting grid',
-    gradient: 'linear-gradient(135deg, #1e2433 0%, #0d1018 100%)',
-  },
-  {
-    id: 'sunny_day',
-    label: 'Sunny Daylight',
-    desc: 'Blue sky, lawn & trees',
-    gradient: 'linear-gradient(180deg, #3b82f6 0%, #bae6fd 58%, #4d7c47 100%)',
-  },
-  {
-    id: 'golden_sunset',
-    label: 'Golden Sunset',
-    desc: 'Warm dusk sky & twilight glow',
-    gradient: 'linear-gradient(180deg, #312e81 0%, #ec4899 48%, #fb923c 80%, #292524 100%)',
-  },
-  {
-    id: 'night_city',
-    label: 'Night Cityscape',
-    desc: 'Starry sky & glowing skyline',
-    gradient: 'linear-gradient(180deg, #020617 0%, #172554 62%, #fbbf24 100%)',
-  },
-  {
-    id: 'coastal_ocean',
-    label: 'Coastal Ocean',
-    desc: 'Azure sky, sea & sandy shore',
-    gradient: 'linear-gradient(180deg, #0284c7 0%, #7dd3fc 52%, #0ea5e9 78%, #e7d5b5 100%)',
-  },
-  {
-    id: 'alpine_forest',
-    label: 'Alpine Forest',
-    desc: 'Snowy peaks & evergreens',
-    gradient: 'linear-gradient(180deg, #2563eb 0%, #cbd5e1 52%, #1f4d36 100%)',
-  },
-];
-
 export const SceneSettingsPopover: React.FC<SceneSettingsPopoverProps> = ({
   settings,
   unit,
+  hideSceneryTab = false,
+  linkedHouses = [],
+  selectedHouseId = null,
+  onSelectHouse,
   onChange,
   onReset,
   onClose,
 }) => {
+  // Remove unused ENV_OPTIONS? Already clean!
   const [tab, setTab] = useState<'camera' | 'lighting' | 'environment'>('camera');
 
   return (
@@ -105,12 +70,14 @@ export const SceneSettingsPopover: React.FC<SceneSettingsPopoverProps> = ({
       </div>
 
       {/* Tabs */}
-      <div className="grid grid-cols-3 gap-1 p-1.5 border-b border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02]">
+      <div className={`grid ${hideSceneryTab ? 'grid-cols-2' : 'grid-cols-3'} gap-1 p-1.5 border-b border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02]`}>
         {(
           [
             { id: 'camera', label: 'Camera', icon: <Camera className="w-3.5 h-3.5" /> },
             { id: 'lighting', label: 'Light & AO', icon: <Sun className="w-3.5 h-3.5" /> },
-            { id: 'environment', label: 'Outside', icon: <Mountain className="w-3.5 h-3.5" /> },
+            ...(!hideSceneryTab
+              ? [{ id: 'environment' as const, label: 'Scenery', icon: <Mountain className="w-3.5 h-3.5" /> }]
+              : []),
           ] as const
         ).map((t) => (
           <button
@@ -398,74 +365,54 @@ export const SceneSettingsPopover: React.FC<SceneSettingsPopoverProps> = ({
           </>
         )}
 
-        {tab === 'environment' && (
-          <div className="flex flex-col gap-2.5">
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Choose the outside backdrop visible around your room & through windows:
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              {ENV_OPTIONS.map((env) => {
-                const active = settings.environment === env.id;
-                return (
-                  <button
-                    key={env.id}
-                    type="button"
-                    onClick={() => {
-                      // Gently tune lighting presets when picking sunset or night city while staying fully customizable
-                      if (env.id === 'golden_sunset') {
-                        onChange({
-                          environment: env.id,
-                          lightWarmth: 0.8,
-                          sunElevation: 22,
-                          sunIntensity: 1.35,
-                          ambientIntensity: 0.55,
-                        });
-                      } else if (env.id === 'night_city') {
-                        onChange({
-                          environment: env.id,
-                          lightWarmth: -0.55,
-                          sunElevation: 48,
-                          sunIntensity: 0.55,
-                          ambientIntensity: 0.35,
-                        });
-                      } else if (env.id === 'sunny_day' || env.id === 'coastal_ocean') {
-                        onChange({
-                          environment: env.id,
-                          lightWarmth: 0.15,
-                          sunElevation: 62,
-                          sunIntensity: 1.5,
-                          ambientIntensity: 0.78,
-                        });
-                      } else {
-                        onChange({
-                          environment: env.id,
-                          lightWarmth: DEFAULT_SCENE_SETTINGS.lightWarmth,
-                          sunElevation: DEFAULT_SCENE_SETTINGS.sunElevation,
-                          sunIntensity: DEFAULT_SCENE_SETTINGS.sunIntensity,
-                          ambientIntensity: DEFAULT_SCENE_SETTINGS.ambientIntensity,
-                        });
-                      }
-                    }}
-                    className={`rounded-xl border overflow-hidden text-left transition flex flex-col ${
-                      active
-                        ? 'border-indigo-500 ring-2 ring-indigo-500/40 bg-indigo-500/10'
-                        : 'border-slate-200 dark:border-white/10 hover:border-indigo-400/50 bg-slate-50/70 dark:bg-white/[0.03]'
-                    }`}
-                  >
-                    <div className="h-11 w-full" style={{ background: env.gradient }} />
-                    <div className="p-2">
-                      <div className="text-[11px] font-semibold text-slate-900 dark:text-white leading-tight">
-                        {env.label}
-                      </div>
-                      <div className="text-[9.5px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
-                        {env.desc}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
+        {tab === 'environment' && !hideSceneryTab && (
+          linkedHouses.length > 0 ? (
+            <div className="flex flex-col gap-3">
+              <div className="p-3 rounded-xl bg-zinc-100 dark:bg-white/[0.05] border border-zinc-200 dark:border-white/10">
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Scenery applied from
+                </div>
+                <div className="text-sm font-semibold text-zinc-900 dark:text-white mt-0.5">
+                  {linkedHouses.find((h) => h.id === selectedHouseId)?.name || linkedHouses[0].name}
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-1.5 leading-relaxed">
+                  Open this house to edit its ground, sky, surroundings & time of day.
+                </p>
+              </div>
+              {linkedHouses.length > 1 && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Swap active house scenery
+                  </div>
+                  {linkedHouses.map((h) => (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => onSelectHouse?.(h.id)}
+                      className={`w-full px-3 py-2 rounded-xl border text-left text-xs font-medium transition ${
+                        (selectedHouseId || linkedHouses[0].id) === h.id
+                          ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 border-transparent'
+                          : 'border-zinc-200 dark:border-white/10 hover:bg-zinc-100 dark:hover:bg-white/5'
+                      }`}
+                    >
+                      {h.name}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          </div>
+          ) : (
+            <SceneryControls
+              compact
+              scenery={resolveScenery(settings.scenery, settings.environment)}
+              onChange={(nextScenery) =>
+                onChange({
+                  scenery: nextScenery,
+                  timeOfDay: nextScenery.timeOfDay,
+                })
+              }
+            />
+          )
         )}
       </div>
     </div>
